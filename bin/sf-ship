@@ -207,13 +207,15 @@ settings_at() {
 # <gates> matches, one per line. 1: a line of <gates> is neither `any <glob>` nor `deleted <glob>`.
 gate_hits() {
   tab=$(printf '\t')
-  tr -d '\r' < "$2" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^#/d' -e '/^$/d' > "$tmp/gates.clean" || return 1
+  # The echo ends a last line that has no newline, which `read` would drop.
+  { tr -d '\r' < "$2" && echo; } | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^#/d' -e '/^$/d' > "$tmp/gates.clean" || return 1
   while read -r kind glob; do
     case "$kind" in any | deleted) [ -n "$glob" ] || return 1 ;; *) return 1 ;; esac
   done < "$tmp/gates.clean"
   while IFS="$tab" read -r change path; do
     while read -r kind glob; do
-      [ "$kind" = any ] || [ "$change" = D ] || continue
+      # T: the file became a symlink or the like, so what it held is gone.
+      [ "$kind" = any ] || [ "$change" = D ] || [ "$change" = T ] || continue
       # shellcheck disable=SC2254 # the gate is a pattern, on purpose
       case "$path" in
         $glob | ${glob#'**/'}) printf '%s\n' "$path" && break ;;

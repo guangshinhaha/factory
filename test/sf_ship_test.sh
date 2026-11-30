@@ -1068,3 +1068,35 @@ test_a_gate_added_during_the_wait_is_seen_before_the_merge() {
   PATH="$TEST_TMP/sleepbin:$PATH"
   assert_held "feature.txt"
 }
+
+test_the_last_gate_line_counts_without_a_final_newline() {
+  world auto
+  git_q checkout main
+  mkdir -p .github && printf 'any none/*\nany ops/*' > .github/factory-merge-gates
+  git add .github && git_q commit -m gates
+  git_q push origin main
+  git_q checkout app-7
+  git_q rebase main
+  git_q push -f origin app-7
+  pr_commit ops/deploy.sh x
+  assert_held "ops/deploy.sh"
+}
+
+test_removed_specs_and_capitalised_test_folders_wait_for_the_owner() {
+  world auto
+  on_main spec/user_spec.rb one
+  on_main Tests/LoginTests.swift one
+  git rm -q spec/user_spec.rb Tests/LoginTests.swift && git_q commit -m "drop tests"
+  in_pr
+  assert_held "Tests/LoginTests.swift, spec/user_spec.rb"
+}
+
+test_a_test_file_swapped_for_a_symlink_waits_for_the_owner() {
+  world auto
+  on_main test/a_test.sh one
+  blob=$(printf /dev/null | git hash-object -w --stdin)
+  git update-index --cacheinfo "120000,$blob,test/a_test.sh" && git_q commit -m symlink
+  git_q checkout -f HEAD
+  in_pr
+  assert_held "test/a_test.sh"
+}

@@ -4,6 +4,7 @@ any bin/sf-ship
 any bin/sf-stop
 any lib/factory.sh
 any lib/merge-gates
+any skills/foreman/*
 any skills/review/*
 any skills/verify/*
 any scripts/check
