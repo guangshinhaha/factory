@@ -8,8 +8,9 @@
 #     `<!-- factory:{"kind":...} -->` grammar, kinds run, task, status, dispatch, result), read back
 #     with one repo-wide `gh api .../issues/comments` per process and folded into the contract's task model.
 #   - Liveness comes from the T3 thread snapshot the foreman writes for each fire, a JSON file named
-#     by FACTORY_T3_THREADS: {"threads":[{"id","title","status","updatedAt","lastMessage"}]}.
-#     A thread belongs to dispatch D when its title ends with `[D]`.
+#     by FACTORY_T3_THREADS: {"total","threads":[{"id","title","status","updatedAt","lastMessage"}]}.
+#     `total` is T3's count of the project's threads: a snapshot holding fewer ids is cut short and
+#     refused (#144). A thread belongs to dispatch D when its title ends with `[D]`.
 #   - A worker start, stop or message, and a worktree's cleanup, is a one-line JSON request appended
 #     to the file named by FACTORY_T3_REQUESTS, which the foreman carries out after sf-act. A
 #     request line is written once per file, and a repeated start reuses the open dispatch, so a
@@ -26,7 +27,7 @@ t3_trusted='["OWNER","MEMBER","COLLABORATOR"]'
 # results{D: ...}}. A pending task whose deps are all completed turns ready after every record. A result counts only for the task's current,
 # still dispatched dispatch; only a dispatch's first result is read. A task, dispatch, result or status
 # marker counts only on the issue of its Run (task) or task (the rest), never from another issue. A missing outcome is failed.
-# threads: the snapshot's threads (an error when the snapshot is bad); thread(D): D's thread, a live
+# threads: the snapshot's threads (an error when the snapshot is bad or cut short); thread(D): D's thread, a live
 # one first. TERMINAL: thread statuses that mean the turn is over.
 T3_DEFS='
 def TERMINAL: ["completed","idle","interrupted","failed","cancelled","rolled_back"];
@@ -60,7 +61,11 @@ def fold: reduce .[] as $r ({runs: [], tasks: {}, disp: {}, results: {}};
     else . end
   | promote);
 def threads: if ($th | length) == 1 and ($th[0] | type) == "object" and ($th[0].threads | type) == "array"
-  then $th[0].threads else error("orch-t3:snapshot") end;
+    and ($th[0].total | type) == "number"
+  then $th[0].total as $total | $th[0].threads
+    | ([.[] | objects | .id | strings] | unique | length) as $held
+    | if $held < $total then error("orch-t3:thread snapshot cut short: \($held) of \($total) threads") else . end
+  else error("orch-t3:snapshot") end;
 def thread($d): [threads[] | select(type == "object" and ((.title // "") | type) == "string" and (.title | endswith("[\($d)]")))]
   | ((map(select(.status as $st | TERMINAL | index($st) | not)) | last) // last);
 # gh rewrites most \u00XX control escapes in an API response into caret notation (\^[), which is not
@@ -125,7 +130,7 @@ t3_why() {
   printf '%s\n' "${_tw%"$t3_cr"}"
 }
 t3_snapshot_error() {
-  echo "orch-t3: thread snapshot [${FACTORY_T3_THREADS:-}] not read: it is missing or has no threads array" >&2
+  echo "orch-t3: thread snapshot [${FACTORY_T3_THREADS:-}] not read: it is missing, or has no threads array or total" >&2
 }
 # t3_fail <what>: the message for a failed t3_jq that may have read the snapshot.
 t3_fail() {
@@ -339,7 +344,7 @@ orch_inbox() {
   _ib=$(t3_jq -c --arg r "$1" --arg repo "$repo" --arg now "$(t3_now)" "$T3_DEFS"'fold | . as $s
     | [.tasks[] | select(.run == $r and .status == "dispatched" and .dispatch != null and $s.results[.dispatch] == null)
         | . as $k | {k: $k, th: thread($k.dispatch)}] as $open
-    | {ok: true, result: {messages: [$open[] | select(.th != null)
+    | threads as $_ | {ok: true, result: {messages: [$open[] | select(.th != null)
         | (.k.title | split(" ")[0]) as $st
         | select(.th.status == "completed" or .th.status == "idle"
             or (($st == "intake" or $st == "plan") and (.th.status as $ts | TERMINAL | index($ts)) != null))
@@ -382,6 +387,7 @@ orch_worktree_ps() {
     [$wt | gsub("\r"; "") | split("\n\n")[] | split("\n") | map(select(. != ""))
       | select(length > 0 and (.[0] | startswith("worktree ")))
       | {path: (.[0] | ltrimstr("worktree ")), branch: (map(select(startswith("branch "))) | .[0] // "" | ltrimstr("branch "))}] as $rows
+    | threads as $_
     | {ok: true, result: {worktrees: [$rows | to_entries[] | .key as $i | .value
         | (.branch | ltrimstr("refs/heads/")) as $b | issue_of($b) as $n
         | {path, branch, repo: $name, isMainWorktree: ($i == 0), linkedIssue: $n,

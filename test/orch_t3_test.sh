@@ -128,6 +128,39 @@ test_a_thread_the_snapshot_lacks_is_unknown_never_gone() {
   assert_contains "$(cat "$TEST_TMP/w")" dispatch_not_found
 }
 
+test_a_snapshot_cut_short_is_reported_and_a_full_one_finds_a_thread_past_the_first_page() {
+  in_process
+  run_with_intake
+  d=$(orch_worker_start "$it" claude sonnet "path:$TEST_TMP/app" "$run" | jq -r '.result.dispatchId')
+  # 101 threads, the dispatch's thread last: past the first page of 100.
+  jq -n --arg d "$d" '{total: 101, threads: ([range(100) | {id: "old-\(.)", title: "old \(.)", status: "idle"}]
+    + [{id: "thr-\($d)", title: "acme/app#7 intake [\($d)]", status: "running"}])}' > "$THREADS"
+  next_process
+  assert_eq alive "$(orch_worker_show "$d" | jq -r .result.liveness)" "thread past the first page"
+  # The last page was not read; a row read twice does not stand in for it; no total proves nothing.
+  jq '.threads |= .[:100]' "$THREADS" > "$TEST_TMP/short.json"
+  jq '.threads |= (.[:100] + .[:1])' "$THREADS" > "$TEST_TMP/twice.json"
+  jq 'del(.total)' "$THREADS" > "$TEST_TMP/nototal.json"
+  for f in short twice nototal; do
+    FACTORY_T3_THREADS=$TEST_TMP/$f.json
+    for call in "orch_inbox $run" orch_worktree_ps "orch_worker_show $d"; do
+      next_process
+      st=0
+      # shellcheck disable=SC2086 # the function and its argument
+      $call > "$TEST_TMP/w" 2>&1 || st=$?
+      assert_eq 1 "$st" "$call status ($f)"
+      assert_contains "$(cat "$TEST_TMP/w")" "thread snapshot"
+    done
+    if grep -q '"dispatch"' "$FACTORY_T3_REQUESTS" 2> /dev/null && [ "$(grep -c '"dispatch"' "$FACTORY_T3_REQUESTS")" -gt 1 ]; then
+      fail "a cut-short snapshot ($f) requested the dispatch again"
+    fi
+  done
+  FACTORY_T3_THREADS=$TEST_TMP/short.json
+  next_process
+  orch_inbox "$run" > "$TEST_TMP/w" 2>&1 || :
+  assert_contains "$(cat "$TEST_TMP/w")" "cut short: 100 of 101 threads"
+}
+
 test_a_repeated_start_keeps_one_dispatch_and_a_lost_start_is_requested_again() {
   in_process
   run_with_intake
