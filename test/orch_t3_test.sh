@@ -319,6 +319,64 @@ test_a_marker_on_another_issue_does_not_touch_a_task() {
   assert_eq 2 "$(orch_task_list "$run" | jq '.result.tasks | length')" "task count"
 }
 
+# gh rewrites most \u00XX control escapes in an API response into caret notation (\^[), which is not
+# JSON (#141), so no marker may carry one.
+test_command_output_with_colour_codes_keeps_every_marker_readable_through_gh() {
+  in_process
+  run_with_intake
+  noisy=$(printf 'git push said:\n\033[38;2;56;56;56mboxed\033[0m\tend \001\007\037')
+  # A diff can spell an escape out: the six characters, not the control character.
+  spelled='gsub("\u001c"; "") C:\\dir "q"'
+  bad=$(printf 'brief \033[1mbold\033[0m %s' "$spelled" | orch_task_create "$run" 'build fix' '[]' | jq -r '.result.taskId')
+  assert_eq "$run.3" "$bad" "third task id"
+  orch_task_fail "$it" "$noisy" > /dev/null
+  # gh matches the characters \u00XX wherever they stand in the comment, escaped or not.
+  if jq -r .body "$GH_SIM/comments.jsonl" | grep -Eq '\\u00(0[0-7]|0[e-f]|1[0-9a-f])'; then fail "a marker holds a control escape gh rewrites"; fi
+  next_process
+  assert_eq "git push said:${nl}boxed$(printf '\t')end " "$(t3_q '.tasks[$t].result' --arg t "$it")" "result without colour codes"
+  assert_eq "brief bold $spelled" "$(t3_q '.tasks[$t].spec' --arg t "$bad")" "spec without colour codes"
+}
+
+test_a_trusted_marker_that_does_not_parse_is_named_and_no_task_id_is_reused() {
+  in_process
+  run_with_intake
+  # As gh returns a marker that held a colour code.
+  comment_as OWNER 7 "{\"kind\":\"task\",\"run\":\"$run\",\"task\":\"$run.3\",\"title\":\"build fix\",\"spec\":\"\\^[[0m\"}"
+  next_process
+  assert_contains "$(orch_task_list "$run" 2>&1 > /dev/null)" "marker on #7 does not parse"
+  before=$(comments_count)
+  next_process
+  if out=$(echo brief | orch_task_create "$run" 'gate fix' '[]' 2>&1); then fail "a task was numbered past an unreadable marker: $out"; fi
+  assert_contains "$out" "a marker on #7 since Run $run opened does not parse"
+  assert_eq "$before" "$(comments_count)" "no comment posted"
+  # The Run can still be failed (abandon), and an older broken marker does not block a later Run.
+  next_process
+  orch_task_fail "$it" "closed" > /dev/null || fail "an open task could not be failed"
+  # shellcheck disable=SC2034 # read by t3_now's callers
+  t3_now() { echo 2099-01-01T00:00:00Z; }
+  later=$(orch_run_create "factory $REPO#7" | jq -r '.result.runId')
+  echo brief | orch_task_create "$later" intake '[]' > /dev/null || fail "an older broken marker blocked a new Run"
+}
+
+# The foreman posts result markers by hand: run the commands its skill gives, as written.
+test_the_foreman_skills_result_commands_post_a_marker_the_adapter_reads_back() {
+  in_process
+  run_with_intake
+  d=$(orch_worker_start "$it" claude sonnet "path:$TEST_TMP/app" "$run" | jq -r '.result.dispatchId')
+  T=$TEST_TMP/skill
+  mkdir -p "$T"
+  body=$(printf 'see -->\n\033[31mred\033[0m "\\u001c"\nfactory-result: {"station":"intake","status":"go"}')
+  printf '%s\n' "$body" > "$T/body"
+  sed -n '/^     ```sh$/,/^     ```$/{/```/!p;}' "$FACTORY_ROOT/skills/foreman/SKILL.md" |
+    sed -e "s/<dispatch>/$d/g" -e 's/<outcome>/succeeded/g' -e 's/<station>/intake/g' -e 's/<n>/7/g' -e "s|<repo>|$REPO|g" > "$T/post.sh"
+  [ -s "$T/post.sh" ] || fail "no sh block in the foreman skill"
+  (export T PATH="$FACTORY_ROOT/bin:$PATH" && sh -eu "$T/post.sh") > /dev/null || fail "the skill's commands failed"
+  next_process
+  assert_eq completed "$(orch_task_list "$run" | jq -r '.result.tasks[0].status')" "intake status"
+  assert_eq "$(printf 'see -->\nred "\\u001c"\nfactory-result: {"station":"intake","status":"go"}')" \
+    "$(orch_worker_read "$d" | jq -r '.result.text | rtrimstr("\n")')" "body"
+}
+
 test_worktree_rm_writes_the_cleanup_request_before_removing_the_worktree() {
   in_process
   run_with_intake
