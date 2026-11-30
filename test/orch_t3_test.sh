@@ -319,6 +319,79 @@ test_a_marker_on_another_issue_does_not_touch_a_task() {
   assert_eq 2 "$(orch_task_list "$run" | jq '.result.tasks | length')" "task count"
 }
 
+# gh rewrites most \u00XX control escapes in an API response into caret notation (\^[), which is not
+# JSON (#141), so no marker may carry one.
+test_command_output_with_colour_codes_keeps_every_marker_readable_through_gh() {
+  in_process
+  run_with_intake
+  noisy=$(printf 'git push said:\n\033[38;2;56;56;56mboxed\033[0m\tend \001\007\037')
+  # A diff can spell an escape out: the six characters, not the control character.
+  spelled='gsub("\u001c"; "") C:\\dir "q"'
+  bad=$(printf 'brief \033[1mbold\033[0m %s' "$spelled" | orch_task_create "$run" 'build fix' '[]' | jq -r '.result.taskId')
+  assert_eq "$run.3" "$bad" "third task id"
+  orch_task_fail "$it" "$noisy" > /dev/null
+  # gh matches the characters \u00XX wherever they stand in the comment, escaped or not.
+  if jq -r .body "$GH_SIM/comments.jsonl" | grep -Eq '\\u00(0[0-7]|0[e-f]|1[0-9a-f])'; then fail "a marker holds a control escape gh rewrites"; fi
+  next_process
+  assert_eq "git push said:${nl}boxed$(printf '\t')end " "$(t3_q '.tasks[$t].result' --arg t "$it")" "result without colour codes"
+  assert_eq "brief bold $spelled" "$(t3_q '.tasks[$t].spec' --arg t "$bad")" "spec without colour codes"
+}
+
+test_a_lost_task_marker_stops_task_creation_instead_of_reusing_its_id() {
+  in_process
+  run_with_intake
+  # Other broken markers use no id, so they block nothing: an example quoted on a last line, and a
+  # task marker of another Run.
+  comment_as OWNER 7 '{...}'
+  comment_as OWNER 7 '{"kind":"task","run":"t3.7.1","task":"t3.7.1.1","spec":"\^["}'
+  next_process
+  assert_eq "$run.3" "$(echo brief | orch_task_create "$run" build '[]' | jq -r '.result.taskId')" "third task"
+  # As gh returns a task marker that held a colour code.
+  comment_as OWNER 7 "{\"kind\":\"task\",\"run\":\"$run\",\"task\":\"$run.4\",\"title\":\"build fix\",\"spec\":\"\\^[[0m\"}"
+  before=$(comments_count)
+  next_process
+  if out=$(echo brief | orch_task_create "$run" 'gate fix' '[]' 2>&1); then fail "a task was numbered past a lost one: $out"; fi
+  assert_contains "$out" "a task marker of Run $run on #7 does not parse"
+  assert_eq "$before" "$(comments_count)" "no comment posted"
+  # The Run can still be failed (abandon), and a later Run is not blocked.
+  orch_task_fail "$it" "closed" > /dev/null || fail "an open task could not be failed"
+  # A Run id holds the second it was made in: give the later Run another one.
+  # shellcheck disable=SC2329 # called by orch_run_create
+  date() { case "$*" in *%Y%m%d%H%M%S*) echo 20990101000000 ;; *) command date "$@" ;; esac; }
+  later=$(orch_run_create "factory $REPO#7" | jq -r '.result.runId')
+  echo brief | orch_task_create "$later" intake '[]' > /dev/null || fail "the lost marker blocked a new Run"
+}
+
+# The foreman posts result markers by hand: run the commands its skill gives, as written.
+test_the_foreman_skills_result_commands_post_a_marker_the_adapter_reads_back() {
+  in_process
+  run_with_intake
+  d=$(orch_worker_start "$it" claude sonnet "path:$TEST_TMP/app" "$run" | jq -r '.result.dispatchId')
+  T=$TEST_TMP/skill
+  mkdir -p "$T"
+  body=$(printf 'see -->\n\033[31mred\033[0m "\\u001c"\nfactory-result: {"station":"intake","status":"go"}')
+  printf '%s\n' "$body" > "$T/body"
+  sed -n '/^     ```sh$/,/^     ```$/{/```/!p;}' "$FACTORY_ROOT/skills/foreman/SKILL.md" |
+    sed -e "s/<dispatch>/$d/g" -e 's/<outcome>/succeeded/g' -e 's/<station>/intake/g' -e 's/<n>/7/g' -e "s|<repo>|$REPO|g" > "$T/post.sh"
+  [ -s "$T/post.sh" ] || fail "no sh block in the foreman skill"
+  # No body file: jq fails, and nothing is posted.
+  before=$(comments_count)
+  mv "$T/body" "$T/body.kept"
+  if env T="$T" PATH="$FACTORY_ROOT/bin:$PATH" sh -eu "$T/post.sh" > /dev/null 2>&1; then fail "posted with no body file"; fi
+  assert_eq "$before" "$(comments_count)" "comments after a failed jq"
+  mv "$T/body.kept" "$T/body"
+  # Under a jq that ends lines in CRLF, as on Windows.
+  mkdir -p "$T/crlf"
+  printf '#!/bin/sh\n"%s" "$@" > "%s" || exit; sed "s/\$/%s/" "%s"\n' "$(command -v jq)" "$T/crlf/out" "$(printf '\r')" "$T/crlf/out" > "$T/crlf/jq"
+  chmod +x "$T/crlf/jq"
+  env T="$T" PATH="$T/crlf:$FACTORY_ROOT/bin:$PATH" sh -eu "$T/post.sh" > /dev/null || fail "the skill's commands failed"
+  next_process
+  assert_eq completed "$(orch_task_list "$run" | jq -r '.result.tasks[0].status')" "intake status"
+  # Compared as JSON strings: jq -r ends every line of a text in CRLF on Windows.
+  assert_eq "$(jq -cn --arg b "$(printf 'see -->\nred "\\u001c"\nfactory-result: {"station":"intake","status":"go"}')" '$b')" \
+    "$(orch_worker_read "$d" | jq -c '.result.text | rtrimstr("\n")')" "body"
+}
+
 test_worktree_rm_writes_the_cleanup_request_before_removing_the_worktree() {
   in_process
   run_with_intake
