@@ -253,7 +253,9 @@ merge_hold() {
   listed=$(git ls-tree "origin/$base" -- .github/factory-merge-gates) || retry ".github/factory-merge-gates on $base not read"
   if [ -n "$listed" ]; then
     echo >> "$tmp/gates"
-    git show "origin/$base:.github/factory-merge-gates" >> "$tmp/gates" || retry ".github/factory-merge-gates on $base not read"
+    # By blob id, never `git show <ref>:<path>`: Git Bash rewrites that argument as a path list.
+    git cat-file blob "$(printf '%s\n' "$listed" | awk '{ print $3 }')" >> "$tmp/gates" \
+      || retry ".github/factory-merge-gates on $base not read"
   fi
   gate_hits "$tmp/changed" "$tmp/gates" > "$tmp/hits" \
     || { hold="a gate line is not 'any <glob>' or 'deleted <glob>' (lib/merge-gates or .github/factory-merge-gates on $base)" && return 0; }

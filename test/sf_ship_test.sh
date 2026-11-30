@@ -1048,6 +1048,8 @@ test_a_malformed_gate_line_holds_every_pr() {
 }
 
 test_a_file_name_git_quotes_holds() {
+  # Windows has no file names that git quotes, so none can be made there.
+  case $(uname -s) in MINGW* | MSYS*) return 0 ;; esac
   world auto
   pr_commit 'a"b.txt' x
   assert_held "can't be checked"
