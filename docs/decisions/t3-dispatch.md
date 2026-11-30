@@ -86,8 +86,10 @@ it shows as failed in T3, and `factory:triage` by hand lists the same issues.
   once all its deps are `completed`. A `dispatch` marker makes it `dispatched`. The first `result`
   for its current dispatch makes it `completed` or `failed`, and later results are ignored. A
   `status` marker sets the status directly.
-- **Thread snapshot** (`$FACTORY_T3_THREADS`): `{"threads":[{"id","title","status","updatedAt","lastMessage"}]}`,
-  taken from `t3_thread_list`. A thread belongs to the dispatch whose id ends its title in brackets
+- **Thread snapshot** (`$FACTORY_T3_THREADS`): `{"total","threads":[{"id","title","status","updatedAt","lastMessage"}]}`,
+  taken from every page of `t3_thread_list`; `total` is the first page's count. A snapshot holding
+  fewer ids than `total` is refused as cut short, so a missing page can't pass as a missing thread
+  and get a station dispatched twice (#144). A thread belongs to the dispatch whose id ends its title in brackets
   (`acme/app#7 build [D]`). If several match, a live one wins. A missing or malformed snapshot fails
   inbox and worktree reads, and makes liveness unknown.
 
