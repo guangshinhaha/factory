@@ -337,25 +337,28 @@ test_command_output_with_colour_codes_keeps_every_marker_readable_through_gh() {
   assert_eq "brief bold $spelled" "$(t3_q '.tasks[$t].spec' --arg t "$bad")" "spec without colour codes"
 }
 
-test_a_trusted_marker_that_does_not_parse_is_named_and_no_task_id_is_reused() {
+test_a_lost_task_marker_stops_task_creation_instead_of_reusing_its_id() {
   in_process
   run_with_intake
-  # As gh returns a marker that held a colour code.
-  comment_as OWNER 7 "{\"kind\":\"task\",\"run\":\"$run\",\"task\":\"$run.3\",\"title\":\"build fix\",\"spec\":\"\\^[[0m\"}"
+  # Other broken markers use no id, so they block nothing: an example quoted on a last line, and a
+  # task marker of another Run.
+  comment_as OWNER 7 '{...}'
+  comment_as OWNER 7 '{"kind":"task","run":"t3.7.1","task":"t3.7.1.1","spec":"\^["}'
   next_process
-  assert_contains "$(orch_task_list "$run" 2>&1 > /dev/null)" "marker on #7 does not parse"
+  assert_eq "$run.3" "$(echo brief | orch_task_create "$run" build '[]' | jq -r '.result.taskId')" "third task"
+  # As gh returns a task marker that held a colour code.
+  comment_as OWNER 7 "{\"kind\":\"task\",\"run\":\"$run\",\"task\":\"$run.4\",\"title\":\"build fix\",\"spec\":\"\\^[[0m\"}"
   before=$(comments_count)
   next_process
-  if out=$(echo brief | orch_task_create "$run" 'gate fix' '[]' 2>&1); then fail "a task was numbered past an unreadable marker: $out"; fi
-  assert_contains "$out" "a marker on #7 since Run $run opened does not parse"
+  if out=$(echo brief | orch_task_create "$run" 'gate fix' '[]' 2>&1); then fail "a task was numbered past a lost one: $out"; fi
+  assert_contains "$out" "a task marker of Run $run on #7 does not parse"
   assert_eq "$before" "$(comments_count)" "no comment posted"
-  # The Run can still be failed (abandon), and an older broken marker does not block a later Run.
-  next_process
+  # The Run can still be failed (abandon), and a later Run is not blocked.
   orch_task_fail "$it" "closed" > /dev/null || fail "an open task could not be failed"
   # shellcheck disable=SC2034 # read by t3_now's callers
   t3_now() { echo 2099-01-01T00:00:00Z; }
   later=$(orch_run_create "factory $REPO#7" | jq -r '.result.runId')
-  echo brief | orch_task_create "$later" intake '[]' > /dev/null || fail "an older broken marker blocked a new Run"
+  echo brief | orch_task_create "$later" intake '[]' > /dev/null || fail "the lost marker blocked a new Run"
 }
 
 # The foreman posts result markers by hand: run the commands its skill gives, as written.
@@ -370,7 +373,17 @@ test_the_foreman_skills_result_commands_post_a_marker_the_adapter_reads_back() {
   sed -n '/^     ```sh$/,/^     ```$/{/```/!p;}' "$FACTORY_ROOT/skills/foreman/SKILL.md" |
     sed -e "s/<dispatch>/$d/g" -e 's/<outcome>/succeeded/g' -e 's/<station>/intake/g' -e 's/<n>/7/g' -e "s|<repo>|$REPO|g" > "$T/post.sh"
   [ -s "$T/post.sh" ] || fail "no sh block in the foreman skill"
-  (export T PATH="$FACTORY_ROOT/bin:$PATH" && sh -eu "$T/post.sh") > /dev/null || fail "the skill's commands failed"
+  # No body file: jq fails, and nothing is posted.
+  before=$(comments_count)
+  mv "$T/body" "$T/body.kept"
+  if env T="$T" PATH="$FACTORY_ROOT/bin:$PATH" sh -eu "$T/post.sh" > /dev/null 2>&1; then fail "posted with no body file"; fi
+  assert_eq "$before" "$(comments_count)" "comments after a failed jq"
+  mv "$T/body.kept" "$T/body"
+  # Under a jq that ends lines in CRLF, as on Windows.
+  mkdir -p "$T/crlf"
+  printf '#!/bin/sh\n"%s" "$@" > "%s" || exit; sed "s/\$/%s/" "%s"\n' "$(command -v jq)" "$T/crlf/out" "$(printf '\r')" "$T/crlf/out" > "$T/crlf/jq"
+  chmod +x "$T/crlf/jq"
+  env T="$T" PATH="$T/crlf:$FACTORY_ROOT/bin:$PATH" sh -eu "$T/post.sh" > /dev/null || fail "the skill's commands failed"
   next_process
   assert_eq completed "$(orch_task_list "$run" | jq -r '.result.tasks[0].status')" "intake status"
   assert_eq "$(printf 'see -->\nred "\\u001c"\nfactory-result: {"station":"intake","status":"go"}')" \

@@ -20,9 +20,10 @@ A shell script can't call T3's tools, so `sf-act` decides and writes requests, a
    - Write the final message, unchanged, to `$T/body`. Then post the comment with exactly this, filling in the `<...>`. Never write the marker's JSON by hand: `marker` keeps a body from closing the HTML comment or being garbled when `gh` reads it back (#141).
 
      ```sh
-     . "$(dirname "$(command -v sf-act)")/../lib/orch-t3.sh"
-     m=$(jq -rn --arg d '<dispatch>' --arg o '<outcome>' --rawfile b "$T/body" "$T3_DEFS"'{kind: "result", dispatch: $d, outcome: $o, body: $b} | marker')
-     printf 'factory: %s finished (%s).\n\n<!-- factory:%s -->\n' '<station>' '<outcome>' "$m" | gh issue comment <n> -R <repo> --body-file -
+     . "$(dirname "$(command -v sf-act)")/../lib/orch-t3.sh" &&
+       m=$(jq -rn --arg d '<dispatch>' --arg o '<outcome>' --rawfile b "$T/body" "$T3_DEFS"'{kind: "result", dispatch: $d, outcome: $o, body: $b} | marker') &&
+       printf 'factory: %s finished (%s).\n\n<!-- factory:%s -->\n' '<station>' '<outcome>' "${m%"$t3_cr"}" |
+       gh issue comment <n> -R <repo> --body-file -
      ```
 4. **Act.** `sf-state <repo>`: if every action is `hold`, skip to step 5 (`sf-state` itself writes a request when a dispatched station has no thread). Otherwise `sf-act --repo <repo>`. It does the GitHub-only work (comments, labels, merges via `sf-ship`) and appends requests. A non-zero exit is not yours to fix: read the log path it prints, and carry on with the requests it wrote.
 5. **Carry out the requests.** Read `$FACTORY_T3_REQUESTS` line by line, in order. One line, one object with one key:

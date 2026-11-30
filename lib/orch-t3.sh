@@ -65,9 +65,9 @@ def thread($d): [threads[] | select(type == "object" and ((.title // "") | type)
   | ((map(select(.status as $st | TERMINAL | index($st) | not)) | last) // last);
 # gh rewrites most \u00XX control escapes in an API response into caret notation (\^[), which is not
 # JSON (#141): a marker holds no colour codes or other control characters. gh also rewrites the plain
-# text \u001c into something that does not parse, so a backslash in a value is written \u005c.
+# text \u001c into something that does not parse, so a backslash before a u is written \u005c.
 def plain: gsub("\u001b\\[[0-?]*[ -/]*[@-~]"; "") | gsub("[\u0001-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]|\u0000"; "");
-def marker: walk(if type == "string" then plain else . end) | tojson | gsub("\\\\\\\\"; "\\u005c") | gsub(">"; "\\u003e");
+def marker: walk(if type == "string" then plain else . end) | tojson | gsub("\\\\\\\\u"; "\\u005cu") | gsub(">"; "\\u003e");
 '
 
 t3_ok() { echo '{"ok":true,"result":{}}'; }
@@ -75,7 +75,7 @@ t3_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
 # t3_records: make sure the records file exists ($FACTORY_T3_CACHE), reading the repo's issue comments
 # once. Each record is one trusted comment whose last non-empty line is a well-formed marker of a T3 kind.
-# A marker line whose JSON does not parse is named on stderr and kept as {issue, bad: true}.
+# A marker line whose JSON does not parse is kept as {issue, at, bad: <its text>}.
 t3_records() {
   if [ -z "${FACTORY_T3_CACHE:-}" ]; then
     if [ -z "${tmp:-}" ] || [ ! -d "$tmp" ]; then echo "orch-t3: no temp dir for the marker records (tmp unset)" >&2; return 1; fi
@@ -92,8 +92,8 @@ t3_records() {
     | ((.issue_url // "") | capture("/issues/(?<n>[0-9]+)$").n | tonumber) as $n
     | .created_at as $at
     | (.body // "" | split("\n") | map(rtrimstr("\r") | select(test("\\S"))) | last // "")
-    | capture("^<!-- factory:(?<j>\\{.*\\}) -->$").j | (try {m: fromjson} catch {bad: true})
-    | if .bad then {issue: $n, at: $at, bad: true} else .m
+    | capture("^<!-- factory:(?<j>\\{.*\\}) -->$").j | . as $j | (try {m: fromjson} catch {bad: $j})
+    | if .bad then {issue: $n, at: $at, bad: .bad} else .m
     | select(type == "object" and (
         (.kind == "run" and (.run | type) == "string" and (.objective | type) == "string")
         or (.kind == "task" and (.task | type) == "string" and (.run | type) == "string" and (.title | type) == "string"
@@ -103,7 +103,6 @@ t3_records() {
         or (.kind == "result" and (.dispatch | type) == "string")))
     | {issue: $n, at: $at, m: .} end' "$FACTORY_T3_CACHE.raw" > "$FACTORY_T3_CACHE.new" 2> /dev/null \
     || { echo "orch-t3: issue comments of $repo not read: gh api printed no comment arrays" >&2; return 1; }
-  jq -r 'select(.bad) | "orch-t3: marker on #\(.issue) does not parse, ignored (comment of \(.at))"' "$FACTORY_T3_CACHE.new" >&2
   mv "$FACTORY_T3_CACHE.new" "$FACTORY_T3_CACHE"
 }
 
@@ -192,17 +191,17 @@ orch_task_list_full() {
     || { echo "orch-t3: tasks not listed: $(t3_why)" >&2; return 1; }
 }
 
-# orch_task_create <run> <title> <deps>: the task id is <run>.<k>, k counting the Run's tasks. An
-# unreadable marker on the Run's issue since the Run opened may be one of them: no task is made.
+# orch_task_create <run> <title> <deps>: the task id is <run>.<k>, k counting the Run's tasks. When
+# one of the Run's task markers does not parse, the count is short: no task is made.
 orch_task_create() {
   _tc_spec=$(cat)
   t3_records || return 1
   _tc_out=$(t3_jq -r --arg r "$1" --arg t "$2" --arg deps "$3" --arg spec "$_tc_spec" "$T3_DEFS"'. as $recs | fold
     | ((.runs[] | select(.id == $r)) // error("orch-t3:run not found: \($r)")) as $run
     | ($run.objective | capture("#(?<n>[0-9]+)$").n | tonumber) as $n
-    | ([$recs | to_entries[] | select(.value.m.kind == "run" and .value.m.run == $r) | .key] | first) as $opened
-    | if any($recs[$opened + 1:][]; .bad and .issue == $n)
-      then error("orch-t3:a marker on #\($n) since Run \($r) opened does not parse, so task ids cannot be numbered") else . end
+    | ("{\"kind\":\"task\",\"run\":\"\($r)\",") as $own
+    | ([$recs[] | select(.issue == $n and .bad != null and (.bad | startswith($own)))] | first) as $lost
+    | if $lost then error("orch-t3:a task marker of Run \($r) on #\($n) does not parse (comment of \($lost.at)), so task ids cannot be numbered") else . end
     | ($deps | try fromjson catch error("orch-t3:deps [\($deps)] are not a JSON array")) as $dl
     | if ($dl | type) != "array" then error("orch-t3:deps [\($deps)] are not a JSON array") else . end
     | "\($r).\([.tasks[] | select(.run == $r)] | length + 1)" as $id

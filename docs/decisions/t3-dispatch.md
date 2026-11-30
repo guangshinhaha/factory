@@ -60,7 +60,7 @@ the contract and sources `lib/orch-t3.sh`.
 Every record is a comment by OWNER, MEMBER or COLLABORATOR whose last line is the existing marker
 grammar, `<!-- factory:{"kind":...} -->`. That gives one grammar and one parser. Kinds the older
 readers don't know are ignored by them. A `>` inside the JSON is written `\u003e`, so a brief can't
-close the HTML comment early. A backslash in a value is written `\u005c` and control characters are
+close the HTML comment early. A backslash before a `u` is written `\u005c` and control characters are
 dropped, because `gh` rewrites some escapes on read ([solution](../solutions/gh-rewrites-escapes.md)). All comments on the repo are read in one paginated
 `gh api repos/<repo>/issues/comments` call per process, then cached in that process's temp dir.
 

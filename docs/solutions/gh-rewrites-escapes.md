@@ -14,7 +14,7 @@ included:
 - Raw C1 characters are rewritten as well. The JSON still parses, but the value differs.
 
 **Fix:** `marker` in `lib/orch-t3.sh` drops colour codes and control characters from every value, then
-writes each backslash as `\`. Every marker that carries free text goes through it, the foreman's
+writes a backslash that stands before a `u` as `\u005c`. Every marker that carries free text goes through it, the foreman's
 result marker included.
 
 **Test it against real gh without GitHub:** serve a JSON body from a local HTTP server, then run
