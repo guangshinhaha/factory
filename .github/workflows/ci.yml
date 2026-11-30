@@ -57,7 +57,13 @@ jobs:
           if command -v shellcheck >/dev/null 2>&1; then shellcheck --version | head -2; exit 0; fi
           case "$RUNNER_OS" in
             macOS) brew install shellcheck ;;
-            Windows) choco install shellcheck -y --no-progress ;;
+            Windows)
+              # The release zip itself, pinned: Chocolatey's package only downloads it, and its feed goes down.
+              cd "$RUNNER_TEMP"
+              curl -sSfL --retry 3 -o shellcheck.zip https://github.com/koalaman/shellcheck/releases/download/v0.9.0/shellcheck-v0.9.0.zip
+              echo "ae58191b1ea4ffd9e5b15da9134146e636440302ce3e2f46863e8d71c8be1bbb *shellcheck.zip" | sha256sum -c -
+              unzip -q shellcheck.zip -d shellcheck
+              echo "$RUNNER_TEMP/shellcheck" >> "$GITHUB_PATH" ;;
             *) sudo apt-get update && sudo apt-get install -y shellcheck ;;
           esac
       - name: scripts/check
