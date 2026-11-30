@@ -7,8 +7,9 @@
 that API text can't drive your terminal. It does this on the raw JSON bytes, `--jq` and `--paginate`
 included:
 
-- `\u0001`–`\u001f` become `\^A`…`\^_`, which is not a JSON escape. The short forms `\b \t \n \f \r`
-  and the escapes for 000b, 000c are left alone.
+- Most of `\u0001`–`\u001f` become `\^A`…`\^_`, which is not a JSON escape. The short forms `\b \t \n \f \r`
+  and the escapes for 0009, 000a, 000b and 000d are left alone. 0008 and 000c become `^H` and `^L`:
+  the JSON still parses, but the value differs.
 - It matches the characters wherever they stand. A value that only spells `\u001c` becomes `\^\`,
   which leaves a lone backslash and breaks the JSON too.
 - Raw C1 characters are rewritten as well. The JSON still parses, but the value differs.

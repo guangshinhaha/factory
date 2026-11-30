@@ -355,8 +355,9 @@ test_a_lost_task_marker_stops_task_creation_instead_of_reusing_its_id() {
   assert_eq "$before" "$(comments_count)" "no comment posted"
   # The Run can still be failed (abandon), and a later Run is not blocked.
   orch_task_fail "$it" "closed" > /dev/null || fail "an open task could not be failed"
-  # shellcheck disable=SC2034 # read by t3_now's callers
-  t3_now() { echo 2099-01-01T00:00:00Z; }
+  # A Run id holds the second it was made in: give the later Run another one.
+  # shellcheck disable=SC2329 # called by orch_run_create
+  date() { case "$*" in *%Y%m%d%H%M%S*) echo 20990101000000 ;; *) command date "$@" ;; esac; }
   later=$(orch_run_create "factory $REPO#7" | jq -r '.result.runId')
   echo brief | orch_task_create "$later" intake '[]' > /dev/null || fail "the lost marker blocked a new Run"
 }
