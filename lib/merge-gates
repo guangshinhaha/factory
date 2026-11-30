@@ -5,7 +5,13 @@
 
 # CI, hooks and the gate lists themselves (a script can't tell weakening from strengthening).
 any .github/*
-any **/lefthook*.yml
+# Hook and secret-scan config, under every name the tools read.
+any **/lefthook.*
+any **/lefthook-local.*
+any **/.lefthook*
+any **/.husky/*
+any **/.pre-commit-config.*
+any **/.gitleaks*
 any CODEOWNERS
 any docs/CODEOWNERS
 

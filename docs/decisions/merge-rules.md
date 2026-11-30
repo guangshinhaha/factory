@@ -7,8 +7,8 @@ hold a PR; none of them allows a merge the mode refuses.
 - **Why a declaration, not a default:** the factory can't tell from a repo whether a merge reaches
   prod. Missing, misspelled or repeated lines hold, as does `prod`.
 - **Why paths:** a script can check which files changed. It can't tell a weaker CI change from a
-  stronger one, so every change under `.github/` and to lefthook holds. Removed or moved test files
-  hold; edited ones, and test commands such as `package.json` scripts, don't, and are left to
+  stronger one, so every change under `.github/`, and to lefthook, husky, pre-commit or gitleaks config,
+  holds. Removed or moved test files hold; edited ones, and test commands such as `package.json` scripts, don't, and are left to
   review and verify. Database migrations run in dev.
 - **Not visible from paths:** new spending outside infra files, deleting real data from application
   code, and a test weakened in place.

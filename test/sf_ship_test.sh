@@ -1100,3 +1100,19 @@ test_a_test_file_swapped_for_a_symlink_waits_for_the_owner() {
   in_pr
   assert_held "test/a_test.sh"
 }
+
+test_every_hook_config_name_waits_for_the_owner() {
+  world auto
+  for f in lefthook.yaml lefthook.toml lefthook.json .lefthook.yml .lefthook-local.yml \
+    lefthook-local.yml .config/lefthook.yml pkg/.lefthook.yaml .lefthook/pre-push/check.sh \
+    .lefthook-local/pre-push/check.sh .husky/pre-push pkg/.husky/pre-commit \
+    .pre-commit-config.yaml .gitleaks.toml .gitleaksignore; do
+    mkdir -p "$(dirname "$f")"
+    echo x > "$f"
+    git add -f "$f"
+  done
+  git_q commit -m hooks
+  in_pr
+  # Eight are named and the rest counted, so all fifteen have to hit.
+  assert_held ", and 7 more"
+}
