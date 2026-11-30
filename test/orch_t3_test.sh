@@ -387,8 +387,9 @@ test_the_foreman_skills_result_commands_post_a_marker_the_adapter_reads_back() {
   env T="$T" PATH="$T/crlf:$FACTORY_ROOT/bin:$PATH" sh -eu "$T/post.sh" > /dev/null || fail "the skill's commands failed"
   next_process
   assert_eq completed "$(orch_task_list "$run" | jq -r '.result.tasks[0].status')" "intake status"
-  assert_eq "$(printf 'see -->\nred "\\u001c"\nfactory-result: {"station":"intake","status":"go"}')" \
-    "$(orch_worker_read "$d" | jq -r '.result.text | rtrimstr("\n")')" "body"
+  # Compared as JSON strings: jq -r ends every line of a text in CRLF on Windows.
+  assert_eq "$(jq -cn --arg b "$(printf 'see -->\nred "\\u001c"\nfactory-result: {"station":"intake","status":"go"}')" '$b')" \
+    "$(orch_worker_read "$d" | jq -c '.result.text | rtrimstr("\n")')" "body"
 }
 
 test_worktree_rm_writes_the_cleanup_request_before_removing_the_worktree() {
