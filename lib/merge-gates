@@ -1,0 +1,25 @@
+# Changed paths that wait for the owner, in every repo sf-ship merges for (#130).
+# One gate per line: `any <glob>` holds a PR that adds, changes or deletes a match; `deleted <glob>`
+# holds one that deletes or moves a match. Globs are shell `case` patterns, so `*` also crosses `/`;
+# a leading `**/` matches at the root too. A repo adds its own lines in .github/factory-merge-gates.
+
+# CI, hooks and the gate lists themselves (a script can't tell weakening from strengthening).
+any .github/*
+any **/lefthook*.yml
+any CODEOWNERS
+any docs/CODEOWNERS
+
+# Credentials and infrastructure (spending, prod).
+any **/.env*
+any **/*.tf
+any **/*.tfvars
+any infra/*
+
+# Removed tests.
+deleted **/test/*
+deleted **/tests/*
+deleted **/__tests__/*
+deleted *_test.*
+deleted *.test.*
+deleted *.spec.*
+deleted **/test_*.py

@@ -230,6 +230,9 @@ else
   fi
 fi
 
+grep -Eq '^[[:space:]]*factory-merge-target:' "$tmp/claude" \
+  || echo "$me: no factory-merge-target on $default, so the factory will not merge: if a merge only reaches dev, add 'factory-merge-target: dev' to CLAUDE.md yourself"
+
 # 3. The foreman's schedule. Only an agent can call schedule_task (and list_scheduled_tasks to see
 # whether it exists).
 auto=factory-$repo

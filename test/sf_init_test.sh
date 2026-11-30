@@ -102,6 +102,7 @@ risk:high"
   sf_init > "$TEST_TMP/out"
   assert_eq "" "$(writes)" "gh writes"
   assert_eq 0 "$(count_calls "gh pr list")" "PR lookups"
+  assert_contains "$(cat "$TEST_TMP/out")" "no factory-merge-target on main, so the factory will not merge"
   assert_contains "$(cat "$TEST_TMP/out")" "already set up on main"
 }
 
