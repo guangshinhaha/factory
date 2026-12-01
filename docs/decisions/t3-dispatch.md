@@ -69,6 +69,7 @@ dropped, because `gh` rewrites some escapes on read ([solution](../solutions/gh-
 | `run` | `run`, `objective` (`factory <repo>#<n>`) | `orch_run_create` |
 | `task` | `run`, `task`, `title`, `deps` (ids), `spec` (the brief) | `orch_task_create` |
 | `dispatch` | `task`, `dispatch`, `agent`, `model`, `worktree` | `orch_worker_start` |
+| `redispatch` | `dispatch` (one more request for a missing thread) | `orch_inbox` |
 | `status` | `task`, `status` (`completed`, `failed` or `ready`), `result`? | `orch_task_complete`, `_fail`, `_ready` |
 | `result` | `dispatch`, `outcome` (`succeeded`, or anything else to fail), `body` | the foreman |
 | `triage-sent` | `untriaged`, `stale` (issue numbers; one comment per batch, on its first issue) | `sf-triage sent`, run by the foreman (#127) |
@@ -89,8 +90,8 @@ it shows as failed in T3, and `factory:triage` by hand lists the same issues.
 - **Thread snapshot** (`$FACTORY_T3_THREADS`): `{"total","threads":[{"id","title","status","updatedAt","lastMessage"}]}`,
   taken from every page of `t3_thread_list` (`id` is its `threadId`); `total` is the first page's count. A snapshot holding
   fewer ids than `total` is refused as cut short, so a missing page can't pass as a missing thread
-  and get a station dispatched twice (#144). A thread belongs to the dispatch whose id ends its title in brackets
-  (`acme/app#7 build [D]`). If several match, a live one wins. A missing or malformed snapshot fails
+  and get a station dispatched twice (#144). A thread belongs to the dispatch whose id, in brackets, starts its title
+  (`[D] acme/app#7 build`) or ends it (the earlier form). If several match, a live one wins. A missing or malformed snapshot fails
   inbox and worktree reads, and makes liveness unknown.
 
 ## Requests (PR 3)
@@ -101,15 +102,24 @@ file. Repeat calls are idempotent: a second `orch_worker_start` reuses the task'
 posts no new marker. A dispatch whose thread is still missing is requested again by the next fire's
 inbox read, so a crashed fire converges.
 
+Those repeat requests are capped (#151). Each one is counted by a marker,
+`{"kind":"redispatch","dispatch":D}`, posted before the request. After 3, the inbox escalates the
+dispatch instead, so `sf-act` nudges it once and then stops the issue. A thread that is never
+matched therefore can't start new workers without end. A request already in this fire's file is
+neither counted nor escalated.
+
 ```json
-{"dispatch":{"id":D,"title":"<repo>#<n> <task title> [D]","repo":R,"issue":N,"run":RUN,"task":T,
+{"dispatch":{"id":D,"title":"[D] <repo>#<n> <task title>","repo":R,"issue":N,"run":RUN,"task":T,
              "station":"build","agent":"claude","model":"sonnet","worktree":"<dir>","brief":"<spec>"}}
-{"stop":{"dispatch":D,"thread":TH|null,"title_suffix":"[D]"}}
-{"send":{"dispatch":D,"thread":TH|null,"title_suffix":"[D]","subject":S,"body":B}}
+{"stop":{"dispatch":D,"thread":TH|null,"title_prefix":"[D]"}}
+{"send":{"dispatch":D,"thread":TH|null,"title_prefix":"[D]","subject":S,"body":B}}
 {"cleanup":{"repo":R,"issue":N,"worktree":"<dir>","branch":"<name>-<n>","threads":[{"dispatch":D,"thread":TH|null}]}}
 ```
 
 - The foreman must give the thread the request's `title`, because that is how the snapshot finds it.
+  The dispatch id comes first: T3 stores a delegated thread's title cut to 72 characters (69 and
+  `...`), so an id at the end is lost for a long repo name (#151). A title ending in `[D]`, the
+  earlier form, still matches.
 - Worktrees are plain `git worktree` checkouts at `<checkout>.worktrees/<name>`, created and removed
   by the script itself. `sf-act` needs the path at once (`prep` reads it back), so this cannot wait
   for a request. Removal refuses a dirty tree, and the branch is deleted only if it is merged

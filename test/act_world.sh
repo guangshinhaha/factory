@@ -147,10 +147,10 @@ result_marker() {
   comment_as OWNER 7 "$(jq -rcn --arg d "$1" --arg b "$2" --arg o "${3:-succeeded}" '{kind: "result", dispatch: $d, outcome: $o, body: $b} | tojson | gsub(">"; "\\u003e")')"
 }
 # thread <dispatch> <status> [updatedAt] [lastMessage]: the dispatch's thread in the snapshot, as
-# the foreman lists it (title ends with [<dispatch>]).
+# the foreman lists it (title starts with [<dispatch>]).
 thread() {
   th_new=$(jq --arg d "$1" --arg s "$2" --arg u "${3:-2026-11-02T00:00:00Z}" --arg l "${4:-}" \
-    '.threads |= (map(select(.title | endswith("[\($d)]") | not)) + [{id: "thr-\($d)", title: "acme/app#7 x [\($d)]", status: $s, updatedAt: $u, lastMessage: $l}])' "$THREADS") || return 1
+    '.threads |= (map(select(.title | startswith("[\($d)]") | not)) + [{id: "thr-\($d)", title: "[\($d)] acme/app#7 x", status: $s, updatedAt: $u, lastMessage: $l}])' "$THREADS") || return 1
   printf '%s\n' "$th_new" > "$THREADS"
 }
 # finish <title> <body> [outcome]: the dispatched worker reported; the foreman posts its result.
