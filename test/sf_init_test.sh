@@ -362,7 +362,7 @@ test_prints_the_schedule_task_call_and_reports_the_foreman_unscheduled() {
   assert_contains "$out" "$REPO set up except the foreman schedule"
   call=$(schedule_call "$TEST_TMP/out")
   assert_eq factory-acme/app "$(printf '%s' "$call" | jq -r .title | tr -d '\r')" "task title"
-  assert_eq 300000 "$(printf '%s' "$call" | jq -r .schedule.everyMs | tr -d '\r')" "interval"
+  assert_eq 900000 "$(printf '%s' "$call" | jq -r .schedule.everyMs | tr -d '\r')" "interval"
   assert_eq interval "$(printf '%s' "$call" | jq -r .schedule.type | tr -d '\r')" "schedule type"
   assert_contains "$(printf '%s' "$call" | jq -r .prompt)" "factory:foreman skill with the argument acme/app"
   assert_eq 1 "$(count_calls "gh pr create")" "PRs"

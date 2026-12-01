@@ -19,7 +19,7 @@ shell scripts keep deciding and gating, and an agent session does the dispatchin
 ## Decision
 
 1. **The foreman is an agent.** `factory:foreman` runs as a T3 scheduled task (`schedule_task`,
-   every 5 minutes, in the repo) in place of the Orca automation and `sf-tick`. Each fire is
+   on a timer, in the repo) in place of the Orca automation and `sf-tick`. Each fire is
    stateless and converges: it reads state, does the next actions, exits.
 2. **Shell decides, agent dispatches.** `sf-state` prints the actions as now. `sf-act` carries out
    the GitHub-only ones (comments, labels, merge via `sf-ship`). For an action that needs a worker,
@@ -88,7 +88,10 @@ it shows as failed in T3, and `factory:triage` by hand lists the same issues.
   for its current dispatch makes it `completed` or `failed`, and later results are ignored. A
   `status` marker sets the status directly.
 - **Thread snapshot** (`$FACTORY_T3_THREADS`): `{"total","threads":[{"id","title","status","updatedAt","lastMessage"}]}`,
-  taken from every page of `t3_thread_list` (`id` is its `threadId`); `total` is the first page's count. A snapshot holding
+  written by `sf-snapshot` from the saved pages of `t3_thread_list` (`id` is its `threadId`; `total` is the largest count
+  a page names; a thread on two pages keeps its newest row). The foreman doesn't write or reshape it itself: every tool
+  call re-reads the whole fire, so the calls it spent on this were most of an idle run's cost (#155). `sf-snapshot` also
+  lists the finished station threads with no result marker. A snapshot holding
   fewer ids than `total` is refused as cut short, so a missing page can't pass as a missing thread
   and get a station dispatched twice (#144). A thread belongs to the dispatch whose id, in brackets, starts its title
   (`[D] acme/app#7 build`) or ends it (the earlier form). If several match, a live one wins. A missing or malformed snapshot fails
