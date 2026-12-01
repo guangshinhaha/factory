@@ -5,12 +5,13 @@
 #
 # A shell script cannot call T3's tools, so nothing here starts, stops or messages a worker:
 #   - Runs, tasks, dispatches and results are marker comments on the issue (the existing
-#     `<!-- factory:{"kind":...} -->` grammar, kinds run, task, status, dispatch, result), read back
+#     `<!-- factory:{"kind":...} -->` grammar, kinds run, task, status, dispatch, redispatch, result), read back
 #     with one repo-wide `gh api .../issues/comments` per process and folded into the contract's task model.
 #   - Liveness comes from the T3 thread snapshot the foreman writes for each fire, a JSON file named
 #     by FACTORY_T3_THREADS: {"total","threads":[{"id","title","status","updatedAt","lastMessage"}]}.
 #     `total` is T3's count of the project's threads: a snapshot holding fewer ids is cut short and
-#     refused (#144). A thread belongs to dispatch D when its title ends with `[D]`.
+#     refused (#144). A thread belongs to dispatch D when its title starts with `[D]`: T3 cuts a long
+#     title's end (#151). A title that ends with `[D]`, the earlier form, still matches.
 #   - A worker start, stop or message, and a worktree's cleanup, is a one-line JSON request appended
 #     to the file named by FACTORY_T3_REQUESTS, which the foreman carries out after sf-act. A
 #     request line is written once per file, and a repeated start reuses the open dispatch, so a
@@ -25,7 +26,8 @@ t3_trusted='["OWNER","MEMBER","COLLABORATOR"]'
 
 # The fold: marker records ({issue, at, m}) in comment order into {runs, tasks{id: task}, disp{D: ...},
 # results{D: ...}}. A pending task whose deps are all completed turns ready after every record. A result counts only for the task's current,
-# still dispatched dispatch; only a dispatch's first result is read. A task, dispatch, result or status
+# still dispatched dispatch; only a dispatch's first result is read. A redispatch marker counts one more
+# request for a dispatch whose thread was missing. A task, dispatch, redispatch, result or status
 # marker counts only on the issue of its Run (task) or task (the rest), never from another issue. A missing outcome is failed.
 # threads: the snapshot's threads (an error when the snapshot is bad or cut short); thread(D): D's thread, a live
 # one first. TERMINAL: thread statuses that mean the turn is over.
@@ -45,7 +47,9 @@ def fold: reduce .[] as $r ({runs: [], tasks: {}, disp: {}, results: {}};
     elif $m.kind == "dispatch" then
       if .tasks[$m.task] == null or .tasks[$m.task].issue != $r.issue or .disp[$m.dispatch] != null then .
       else .tasks[$m.task] |= (.status = "dispatched" | .dispatch = $m.dispatch)
-        | .disp[$m.dispatch] = {task: $m.task, agent: $m.agent, model: $m.model, worktree: $m.worktree, at: $r.at} end
+        | .disp[$m.dispatch] = {task: $m.task, agent: $m.agent, model: $m.model, worktree: $m.worktree, at: $r.at, again: 0} end
+    elif $m.kind == "redispatch" then
+      if .disp[$m.dispatch] == null or .tasks[.disp[$m.dispatch].task].issue != $r.issue then . else .disp[$m.dispatch].again += 1 end
     elif $m.kind == "result" then
       $m.dispatch as $d | (if $m.outcome == "succeeded" then "succeeded" else "failed" end) as $o
       | if .disp[$d] == null or .tasks[.disp[$d].task].issue != $r.issue or .results[$d] != null then .
@@ -66,12 +70,14 @@ def threads: if ($th | length) == 1 and ($th[0] | type) == "object" and ($th[0].
     | ([.[] | objects | .id | strings] | unique | length) as $held
     | if $held < $total then error("orch-t3:thread snapshot cut short: \($held) of \($total) threads") else . end
   else error("orch-t3:snapshot") end;
-def thread($d): [threads[] | select(type == "object" and ((.title // "") | type) == "string" and (.title | endswith("[\($d)]")))]
+def thread($d): "[\($d)]" as $tag
+  | [threads[] | select(type == "object" and ((.title // "") | type) == "string" and (.title | startswith($tag) or endswith($tag)))]
   | ((map(select(.status as $st | TERMINAL | index($st) | not)) | last) // last);
 # gh rewrites most \u00XX control escapes in an API response into caret notation (\^[), which is not
 # JSON (#141): a marker holds no colour codes or other control characters. gh also rewrites the plain
 # text \u001c into something that does not parse, so a backslash before a u is written \u005c.
 def plain: gsub("\u001b\\[[0-?]*[ -/]*[@-~]"; "") | gsub("[\u0001-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]|\u0000"; "");
+def title($repo; $k; $d): "[\($d)] \($repo)#\($k.issue) \($k.title)";
 def marker: walk(if type == "string" then plain else . end) | tojson | gsub("\\\\\\\\u"; "\\u005cu") | gsub(">"; "\\u003e");
 '
 
@@ -105,7 +111,7 @@ t3_records() {
           and ((.deps // []) | type) == "array" and all((.deps // [])[]; type == "string"))
         or (.kind == "status" and (.task | type) == "string" and (.status | type) == "string")
         or (.kind == "dispatch" and (.task | type) == "string" and (.dispatch | type) == "string")
-        or (.kind == "result" and (.dispatch | type) == "string")))
+        or ((.kind == "result" or .kind == "redispatch") and (.dispatch | type) == "string")))
     | {issue: $n, at: $at, m: .} end' "$FACTORY_T3_CACHE.raw" > "$FACTORY_T3_CACHE.new" 2> /dev/null \
     || { echo "orch-t3: issue comments of $repo not read: gh api printed no comment arrays" >&2; return 1; }
   mv "$FACTORY_T3_CACHE.new" "$FACTORY_T3_CACHE"
@@ -268,7 +274,7 @@ orch_worker_start() {
        else error("orch-t3:task \($t) is \($k.status), not ready") end) as $x
     | (if $x.new then "new" else "reuse" end), $x.d, $k.issue, $k.title,
       ({kind: "dispatch", task: $t, dispatch: $x.d, agent: $x.agent, model: $x.model, worktree: $x.worktree} | marker),
-      ({dispatch: {id: $x.d, title: "\($repo)#\($k.issue) \($k.title) [\($x.d)]", repo: $repo, issue: $k.issue, run: $k.run,
+      ({dispatch: {id: $x.d, title: title($repo; $k; $x.d), repo: $repo, issue: $k.issue, run: $k.run,
         task: $t, station: ($k.title | split(" ")[0]), agent: $x.agent, model: $x.model, worktree: $x.worktree, brief: $k.spec}} | tojson)') \
     || { echo "orch-t3: worker of task $1 not started: $(t3_why)" >&2; return 1; }
   {
@@ -325,7 +331,7 @@ t3_worker_request() {
     | if .disp[$d] == null or .results[$d] != null then empty
       else (if $snap == "yes" then thread($d) else null end) as $th1
         | if $th1 != null and (TERMINAL | index($th1.status)) != null and $kind == "stop" then empty
-          else {($kind): ({dispatch: $d, thread: ($th1.id // null), title_suffix: "[\($d)]"}
+          else {($kind): ({dispatch: $d, thread: ($th1.id // null), title_prefix: "[\($d)]"}
             + (if $kind == "send" then {subject: $subject, body: $body} else {} end))} | tojson end end') \
     || { echo "orch-t3: $2 request for dispatch $1 not made: $(t3_why)" >&2; return 1; }
   [ -z "$_wr" ] || t3_request "${_wr%"$t3_cr"}" || return 1
@@ -336,36 +342,53 @@ orch_worker_send() { t3_worker_request "$1" send "$3" "$4"; }
 
 # orch_inbox <run>: an escalation "Worker stopped without reporting" for each dispatched task of the
 # Run whose thread's turn is over with no result: completed or idle; failed, interrupted, cancelled
-# or rolled back only for intake and plan (the other stations' worktree row witnesses that). Its time is the thread's updatedAt. A dispatched task whose thread the
-# snapshot lacks gets its dispatch request again, so a start lost in a crash converges.
+# or rolled back only for intake and plan (the other stations' worktree row witnesses that). Its time
+# is the thread's updatedAt. A dispatched task whose thread the snapshot lacks gets its dispatch
+# request again, so a start lost in a crash converges: at most T3_REDISPATCHES times, each counted by
+# a redispatch marker posted before the request, then it is escalated (at now), so a thread that is
+# never matched ends in a stop, not in new workers without end (#151). A request already in this
+# fire's file is neither counted nor escalated: a fire reads the inbox more than once. Without
+# FACTORY_T3_REQUESTS nothing is posted or requested.
+T3_REDISPATCHES=3
 orch_inbox() {
   t3_records || return 1
   if [ "${FACTORY_T3_THREADS:+x}" != x ] || [ ! -r "$FACTORY_T3_THREADS" ]; then t3_snapshot_error; return 1; fi
-  _ib=$(t3_jq -c --arg r "$1" --arg repo "$repo" --arg now "$(t3_now)" "$T3_DEFS"'fold | . as $s
+  : > "$FACTORY_T3_CACHE.req"
+  if [ -n "${FACTORY_T3_REQUESTS:-}" ] && [ -f "$FACTORY_T3_REQUESTS" ]; then
+    cat "$FACTORY_T3_REQUESTS" > "$FACTORY_T3_CACHE.req" || { echo "orch-t3: inbox of Run $1 not read: $FACTORY_T3_REQUESTS not read" >&2; return 1; }
+  fi
+  _ib=$(t3_jq -r --arg r "$1" --arg repo "$repo" --arg now "$(t3_now)" --rawfile req "$FACTORY_T3_CACHE.req" \
+    --argjson max "$T3_REDISPATCHES" "$T3_DEFS"'fold | . as $s
+    | [$req | split("\n")[] | (fromjson? | .dispatch.id? // empty)] as $asked
     | [.tasks[] | select(.run == $r and .status == "dispatched" and .dispatch != null and $s.results[.dispatch] == null)
         | . as $k | {k: $k, th: thread($k.dispatch)}] as $open
-    | threads as $_ | {ok: true, result: {messages: [$open[] | select(.th != null)
+    | [$open[] | select(.th == null) | .k | select(.dispatch as $d | $asked | index($d) == null)] as $lost
+    | def stopped($k; $at): {type: "escalation", subject: "Worker stopped without reporting",
+          payload: ({taskId: $k.id, dispatchId: $k.dispatch} | tojson), created_at: $at};
+    threads as $_ | ({ok: true, result: {messages: ([$open[] | select(.th != null)
         | (.k.title | split(" ")[0]) as $st
         | select(.th.status == "completed" or .th.status == "idle"
             or (($st == "intake" or $st == "plan") and (.th.status as $ts | TERMINAL | index($ts)) != null))
-        | {type: "escalation", subject: "Worker stopped without reporting",
-           payload: ({taskId: .k.id, dispatchId: .k.dispatch} | tojson), created_at: (.th.updatedAt // $s.disp[.k.dispatch].at)}]}},
-      ($open[] | select(.th == null) | .k as $k | $s.disp[$k.dispatch] as $x
-        | {dispatch: {id: $k.dispatch, title: "\($repo)#\($k.issue) \($k.title) [\($k.dispatch)]", repo: $repo, issue: $k.issue, run: $k.run,
-            task: $k.id, station: ($k.title | split(" ")[0]), agent: $x.agent, model: $x.model, worktree: $x.worktree, brief: $k.spec}})') \
+        | stopped(.k; .th.updatedAt // $s.disp[.k.dispatch].at)]
+      + [$lost[] | select($s.disp[.dispatch].again >= $max) | stopped(.; $now)])}} | tojson),
+      ($lost[] | . as $k | $s.disp[$k.dispatch] as $x | select($x.again < $max)
+        | $k.issue, ({kind: "redispatch", dispatch: $k.dispatch} | marker),
+          ({dispatch: {id: $k.dispatch, title: title($repo; $k; $k.dispatch), repo: $repo, issue: $k.issue, run: $k.run,
+            task: $k.id, station: ($k.title | split(" ")[0]), agent: $x.agent, model: $x.model, worktree: $x.worktree, brief: $k.spec}} | tojson))') \
     || { t3_fail "inbox of Run $1 not read"; return 1; }
-  _ib_first=1
-  while IFS= read -r _ib_l; do
-    _ib_l=${_ib_l%"$t3_cr"}
-    if [ "$_ib_first" = 1 ]; then
-      printf '%s\n' "$_ib_l"
-      _ib_first=0
-    elif [ -n "${FACTORY_T3_REQUESTS:-}" ]; then
-      t3_request "$_ib_l" || return 1
-    fi
-  done << EOF
+  # The inbox, then three lines for each request to make again: issue, marker, request.
+  {
+    IFS= read -r _ib_box
+    while [ -n "${FACTORY_T3_REQUESTS:-}" ] && IFS= read -r _ib_n; do
+      IFS= read -r _ib_m
+      IFS= read -r _ib_req
+      t3_post "${_ib_n%"$t3_cr"}" "factory: no T3 thread found for a dispatched station; requesting it again." "${_ib_m%"$t3_cr"}" || return 1
+      t3_request "${_ib_req%"$t3_cr"}" || return 1
+    done
+  } << EOF
 $_ib
 EOF
+  printf '%s\n' "${_ib_box%"$t3_cr"}"
 }
 
 # ---- Worktrees ------------------------------------------------------------------------------------

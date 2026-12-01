@@ -134,7 +134,7 @@ test_a_snapshot_cut_short_is_reported_and_a_full_one_finds_a_thread_past_the_fir
   d=$(orch_worker_start "$it" claude sonnet "path:$TEST_TMP/app" "$run" | jq -r '.result.dispatchId')
   # 101 threads, the dispatch's thread last: past the first page of 100.
   jq -n --arg d "$d" '{total: 101, threads: ([range(100) | {id: "old-\(.)", title: "old \(.)", status: "idle"}]
-    + [{id: "thr-\($d)", title: "acme/app#7 intake [\($d)]", status: "running"}])}' > "$THREADS"
+    + [{id: "thr-\($d)", title: "[\($d)] acme/app#7 intake", status: "running"}])}' > "$THREADS"
   next_process
   assert_eq alive "$(orch_worker_show "$d" | jq -r .result.liveness)" "thread past the first page"
   # The last page was not read; a row read twice does not stand in for it; no total proves nothing.
@@ -167,7 +167,7 @@ test_a_repeated_start_keeps_one_dispatch_and_a_lost_start_is_requested_again() {
   d=$(orch_worker_start "$it" claude sonnet "path:$TEST_TMP/app" "$run" | jq -r '.result.dispatchId')
   n=$(comments_count)
   req=$(requests_of dispatch)
-  assert_eq "{\"id\":\"$d\",\"title\":\"acme/app#7 intake [$d]\",\"issue\":7,\"station\":\"intake\",\"agent\":\"claude\",\"model\":\"sonnet\"}" \
+  assert_eq "{\"id\":\"$d\",\"title\":\"[$d] acme/app#7 intake\",\"issue\":7,\"station\":\"intake\",\"agent\":\"claude\",\"model\":\"sonnet\"}" \
     "$(printf '%s' "$req" | jq -c '.dispatch | {id, title, issue, station, agent, model}')" "dispatch request"
   # The path's drive form differs on Windows (C:/... vs /tmp/...): compare its last component.
   assert_eq app "$(printf '%s' "$req" | jq -r '.dispatch.worktree' | sed 's,.*/,,')" "dispatch request worktree"
@@ -207,7 +207,7 @@ test_stop_and_send_are_requests_and_a_finished_thread_needs_no_stop() {
   orch_worker_stop "$d" > /dev/null
   orch_worker_stop "$d" > /dev/null
   orch_worker_send "$d" "$run" "factory: report your result" "say it" > /dev/null
-  assert_eq "{\"dispatch\":\"$d\",\"thread\":\"thr-$d\",\"title_suffix\":\"[$d]\"}" "$(requests_of stop | jq -c .stop)" "one stop request"
+  assert_eq "{\"dispatch\":\"$d\",\"thread\":\"thr-$d\",\"title_prefix\":\"[$d]\"}" "$(requests_of stop | jq -c .stop)" "one stop request"
   assert_eq "factory: report your result|say it" "$(requests_of send | jq -r '.send | "\(.subject)|\(.body)"')" "send request"
   : > "$REQUESTS"
   thread "$d" interrupted
@@ -263,7 +263,7 @@ test_t3_go_builds_then_the_gate_opens_a_pr_and_review_is_dispatched() {
   assert_eq "$(git rev-parse origin/main)" "$(git -C "$(wt_path)" rev-parse HEAD)" "branch base"
   assert_contains "$(spec_of review)" "PR #12"
   assert_eq claude/opus "$(agent_of review)" "review agent"
-  assert_eq "acme/app#7 review [$(dispatch_of review)]" "$(requests_of dispatch | jq -r 'select(.dispatch.station == "review") | .dispatch.title')" "review request"
+  assert_eq "[$(dispatch_of review)] acme/app#7 review" "$(requests_of dispatch | jq -r 'select(.dispatch.station == "review") | .dispatch.title')" "review request"
 }
 
 test_t3_worker_stopped_without_reporting_is_nudged_once_then_stopped() {
@@ -436,4 +436,88 @@ test_worktree_rm_writes_the_cleanup_request_before_removing_the_worktree() {
   # git refuses the dirty worktree, as a crash between the two steps would leave it.
   if orch_worktree_rm "$TEST_TMP/wt" > /dev/null 2>&1; then fail "the dirty worktree was removed"; fi
   assert_contains "$(requests_of cleanup)" "\"dispatch\":\"$d\""
+}
+
+# cut_title <title>: as T3 saves a long one: 72 characters, the last 3 of them dots.
+cut_title() { printf '%s' "$1" | jq -Rr 'if length > 72 then .[:69] + "..." else . end' | tr -d '\r'; }
+# titled_thread <id> <title> <status>: the only thread of the snapshot.
+titled_thread() { jq -n --arg i "$1" --arg t "$2" --arg s "$3" '{total: 1, threads: [{id: $i, title: $t, status: $s}]}' > "$THREADS"; }
+
+test_a_title_t3_cut_short_still_matches_its_dispatch() {
+  in_process
+  run_with_intake
+  d=$(orch_worker_start "$it" claude sonnet "path:$TEST_TMP/app" "$run" | jq -r '.result.dispatchId')
+  # The requested title, its repo made as long as a long owner/name, then cut as T3 cuts it.
+  title=$(requests_of dispatch | jq -r .dispatch.title | tr -d '\r')
+  long=$(printf '%s' "$title" | sed 's,acme/app,some-long-owner/a-repository-with-a-very-long-name,')
+  titled_thread thr-1 "$(cut_title "$long")" running
+  : > "$REQUESTS"
+  next_process
+  assert_eq alive "$(orch_worker_show "$d" | jq -r .result.liveness)" "cut title"
+  orch_inbox "$run" > /dev/null
+  assert_eq "" "$(requests_of dispatch)" "request while the cut-title thread runs"
+}
+
+test_a_title_that_ends_in_the_dispatch_id_still_matches() {
+  in_process
+  run_with_intake
+  d=$(orch_worker_start "$it" claude sonnet "path:$TEST_TMP/app" "$run" | jq -r '.result.dispatchId')
+  titled_thread thr-1 "acme/app#7 intake [$d]" running
+  next_process
+  assert_eq alive "$(orch_worker_show "$d" | jq -r .result.liveness)" "title from before the id moved to the front"
+  # Another dispatch's id, or this one in the middle of a title, is not this dispatch's thread.
+  titled_thread thr-1 "[${d}0] acme/app#7 intake" running
+  if orch_worker_show "$d" > /dev/null 2>&1; then fail "d${d##*.d}0 matched"; fi
+  titled_thread thr-1 "notes on [$d] from yesterday" running
+  if orch_worker_show "$d" > /dev/null 2>&1; then fail "an id in the middle matched"; fi
+}
+
+test_a_dispatch_with_no_thread_is_requested_3_more_times_then_escalated() {
+  in_process
+  run_with_intake
+  d=$(orch_worker_start "$it" claude sonnet "path:$TEST_TMP/app" "$run" | jq -r '.result.dispatchId')
+  for fire in 1 2 3; do
+    : > "$REQUESTS"
+    next_process
+    # A fire reads the inbox twice (sf-state alone, then inside sf-act): one attempt, no escalation.
+    assert_eq '[]' "$(orch_inbox "$run" | jq -c .result.messages)" "fire $fire, first read"
+    next_process
+    assert_eq '[]' "$(orch_inbox "$run" | jq -c .result.messages)" "fire $fire, second read"
+    assert_eq 1 "$(requests_of dispatch | wc -l | tr -d ' ')" "fire $fire requests"
+    assert_eq "$fire" "$(posted_of redispatch | grep -c "\"dispatch\":\"$d\"")" "fire $fire markers"
+  done
+  : > "$REQUESTS"
+  next_process
+  assert_eq "$d" "$(orch_inbox "$run" | jq -r '.result.messages[] | .payload | fromjson | .dispatchId')" "escalated"
+  assert_eq "" "$(requests_of dispatch)" "a 4th request"
+  assert_eq 3 "$(posted_of redispatch | grep -c redispatch)" "markers after the limit"
+  # A thread that turns up late is found as usual.
+  thread "$d" running
+  next_process
+  assert_eq '[]' "$(orch_inbox "$run" | jq -c .result.messages)" "late thread"
+}
+
+test_a_redispatch_marker_that_is_not_posted_asks_for_nothing() {
+  in_process
+  run_with_intake
+  orch_worker_start "$it" claude sonnet "path:$TEST_TMP/app" "$run" > /dev/null
+  : > "$REQUESTS"
+  comment_fails redispatch
+  next_process
+  if orch_inbox "$run" > /dev/null 2>&1; then fail "inbox read with the marker unposted"; fi
+  assert_eq "" "$(requests_of dispatch)" "uncounted request"
+}
+
+test_t3_a_thread_that_never_appears_is_stopped_after_its_requests_run_out() {
+  world
+  acts
+  d=$(dispatch_of intake)
+  for fire in 1 2 3 4; do : > "$REQUESTS"; acts; done
+  assert_eq "" "$(requests_of dispatch)" "requests on the 4th fire after the first"
+  assert_contains "$(fake_stdin)" "\"kind\":\"nudge\",\"dispatch\":\"$d\""
+  m=$(jq -cn --arg d "$d" '{kind: "nudge", dispatch: $d}')
+  timeline "[$READY_EVENT,$(marker_comment "$m" 2026-11-03T00:01:00Z)]"
+  acts
+  assert_eq failed "$(status_of intake)" "intake"
+  assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" "worker stopped without reporting, again after a nudge"
 }
