@@ -1,7 +1,7 @@
 # factory
 
 Daemon-less software factory on T3 Code: turns `ready` GitHub issues into reviewed, merged PRs.
-A T3 scheduled task runs the `factory:foreman` skill every 5 minutes (`sf-init` prints the call that
+A T3 scheduled task runs the `factory:foreman` skill every 15 minutes (`sf-init` prints the call that
 creates it). See CLAUDE.md for the layout and the plan issue (#11), and `docs/decisions/t3-dispatch.md`
 for how stations are dispatched.
 

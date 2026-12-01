@@ -16,7 +16,7 @@
 #     an open PR from this repo's `factory-init` (not a fork's) means it waits for that PR.
 #     Never pushes the default branch, and runs none of the repo's git hooks (see below).
 #  3. The foreman's schedule: a shell can't call T3's tools, so sf-init prints the exact
-#     `schedule_task` call that schedules the foreman (title factory-<owner>/<repo>, every 5 min,
+#     `schedule_task` call that schedules the foreman (title factory-<owner>/<repo>, every 15 min,
 #     prompt running factory:foreman) for the agent to make, and ends `foreman: not scheduled`.
 #
 # Before any write it checks that gantry's gates, which sf-act runs, resolve on this PATH, and
@@ -238,7 +238,7 @@ grep -Eq '^[[:space:]]*factory-merge-target:' "$tmp/claude" \
 auto=factory-$repo
 # shellcheck disable=SC2016 # jq program in single quotes
 call=$(jq_lf -cn --arg t "$auto" --arg p "Run the factory foreman for $repo: invoke the factory:foreman skill with the argument $repo, in the repo's main checkout at $ws." \
-  '{title: $t, prompt: $p, schedule: {type: "interval", everyMs: 300000}, bindToCurrentThread: false, freshSession: true}')
+  '{title: $t, prompt: $p, schedule: {type: "interval", everyMs: 900000}, bindToCurrentThread: false, freshSession: true}')
 echo "$me: foreman: not scheduled (T3 scheduled tasks can only be made by an agent)"
 echo "$me: if list_scheduled_tasks has no task titled $auto, call schedule_task with: $call"
 echo "$me: $repo set up except the foreman schedule"

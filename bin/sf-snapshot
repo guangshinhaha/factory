@@ -1,0 +1,78 @@
+#!/bin/sh
+# shellcheck disable=SC2016 # jq programs in single quotes
+# sf-snapshot: turn the foreman's saved t3_thread_list pages into the thread snapshot, and list the
+# station threads whose result is not posted yet (#155). It writes no GitHub state.
+# Usage: sf-snapshot owner/repo page.json...
+#   Each page file is one t3_thread_list result, as T3 returned it:
+#   {"projectId","total","threads":[{"threadId","title","status","updatedAt","lastMessage"?}]}.
+#   Writes $FACTORY_T3_THREADS: {"total","threads":[{"id","title","status","updatedAt","lastMessage"}]}.
+#   total is the largest any page names; a thread on two pages keeps its newest row.
+# Prints `threads: <held> of <total>`, then one `unposted <issue> <dispatch> <threadId>` line per
+# dispatch with a completed or idle thread and no result marker on its issue.
+# Exit 0: the snapshot is written. 1: a page or a read failed, or the pages hold fewer threads than
+# total; nothing on stdout and no snapshot file. 2: bad arguments.
+set -u
+
+me=sf-snapshot
+root=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=lib/factory.sh
+. "$root/lib/factory.sh"
+# shellcheck source=lib/orch-t3.sh
+. "$root/lib/orch-t3.sh"
+need_jq
+
+usage="usage: sf-snapshot owner/repo page.json..."
+[ $# -ge 2 ] || usage_error "$usage"
+repo=$1
+shift
+case "$repo" in
+  */*) ;;
+  *) usage_error "repo [$repo] is not owner/repo" ;;
+esac
+out=${FACTORY_T3_THREADS:-}
+[ -n "$out" ] || usage_error "FACTORY_T3_THREADS is not set: no file for the snapshot"
+rm -f "$out" || die "earlier snapshot not removed: $out"
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/sf-snapshot.XXXXXX") || die "temp dir not created"
+trap 'rm -rf "$tmp"' EXIT
+
+: > "$tmp/pages"
+for page in "$@"; do
+  jq -cs 'if length == 1 and (.[0] | type == "object" and (.projectId | type) == "string" and (.total | type) == "number"
+      and (.threads | type) == "array" and all(.threads[]; type == "object" and (.threadId | type) == "string"
+        and (.title | type) == "string" and (.status | type) == "string" and (.updatedAt | type) == "string"))
+    then .[0] else error("shape") end' "$page" >> "$tmp/pages" 2> /dev/null \
+    || die "not a t3_thread_list result: $page"
+done
+jq -es 'map(.projectId) | unique | length == 1' "$tmp/pages" > /dev/null || die "pages of more than one project"
+
+# A page read later can hold a thread again (the list moves while it is read): keep its newest row.
+jq -cs '{total: (map(.total) | max),
+    threads: [map(.threads[]) | group_by(.threadId)[] | max_by(.updatedAt)
+      | {id: .threadId, title, status, updatedAt, lastMessage: (.lastMessage // null)}]}' \
+  "$tmp/pages" > "$tmp/snapshot" || die "pages not joined"
+counts=$(jq_lf -r '"\(.threads | length) \(.total)"' "$tmp/snapshot") || die "joined pages not counted"
+held=${counts% *} total=${counts#* }
+[ "$held" -ge "$total" ] || die "thread snapshot cut short: $held of $total threads"
+
+# Station threads whose turn is over, one per dispatch. The tag leads the title; an older one ends it.
+jq -c '["completed", "idle"] as $over
+  | def tag: capture("^\\[(?<d>t3\\.(?<n>[0-9]+)\\.[^][ ]+)\\]") // capture("\\[(?<d>t3\\.(?<n>[0-9]+)\\.[^][ ]+)\\]$");
+    [.threads[] | select(.status as $s | $over | index($s)) | . as $t | .title | tag // empty
+      | {n: (.n | tonumber), d: .d, id: $t.id, at: $t.updatedAt}]
+    | group_by(.d) | map(max_by(.at)) | sort_by(.n, .d)' "$tmp/snapshot" > "$tmp/over" || die "station threads not read"
+unposted=
+if [ "$(jq_lf length "$tmp/over")" != 0 ]; then
+  unset FACTORY_T3_CACHE
+  t3_records || exit 1
+  # A result marker that no longer parses was still posted.
+  unposted=$(jq_lf -rs --slurpfile over "$tmp/over" '. as $records | $over[0][] | . as $t
+    | select(any($records[]; .issue == $t.n and (
+        (.m.kind? == "result" and .m.dispatch == $t.d)
+        or ((.bad // "") | contains("\"kind\":\"result\"") and contains("\"dispatch\":\"\($t.d)\"")))) | not)
+    | "unposted \($t.n) \($t.d) \($t.id)"' "$FACTORY_T3_CACHE") || die "unposted results not listed"
+fi
+
+cp "$tmp/snapshot" "$out" || die "snapshot not written: $out"
+printf 'threads: %s of %s\n' "$held" "$total"
+[ -z "$unposted" ] || printf '%s\n' "$unposted"
