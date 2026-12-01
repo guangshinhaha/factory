@@ -20,7 +20,7 @@ ship_world_repos() {
   git config user.email test@example.com
   git config user.name test
   git_q checkout -b main
-  printf '# app\n\nshinstack-mode: %s\n' "$1" > CLAUDE.md
+  printf '# app\n\nshinstack-mode: %s\nfactory-merge-target: dev\n' "$1" > CLAUDE.md
   git add CLAUDE.md && git_q commit -m init
   commit shared.txt base
   git_q push origin main

@@ -10,6 +10,12 @@ for how stations are dispatched.
 Set in the target repo's CLAUDE.md, on its default branch. `sf-init` adds `factory-concurrency` and `factory-sensitive`.
 
 - `shinstack-mode: auto|supervised|manual`: how far the factory goes on its own (merge needs `auto`).
+- `factory-merge-target: dev|prod`: where a merge to the default branch goes. The factory merges on its
+  own only with exactly one line saying `dev`; with `prod` or no line, every PR waits for you. Write it
+  yourself: `sf-init` never adds it. Even with `dev`, a PR waits for you when it changes the merge
+  settings, or a path in `lib/merge-gates` (CI and hooks, credentials, infrastructure, removed tests)
+  or in the repo's `.github/factory-merge-gates` (same format). The issue comment says why and gives
+  the merge command. See `docs/decisions/merge-rules.md`.
 - `factory-concurrency: N`: live Runs for this repo (default 2).
 - `factory-release-path: #N`: while issue N is open, only the ready issues on its list lines (`- #12`,
   `1. #12`, `- [ ] #12`; prose mentions don't count) start, in list order. N closed: no path, all ready

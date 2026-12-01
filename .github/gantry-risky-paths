@@ -4,3 +4,4 @@
 skills/**
 bin/**
 .claude-plugin/**
+lib/**

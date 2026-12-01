@@ -1,0 +1,11 @@
+# This repo's own merge checks wait for the owner (lib/merge-gates has the format).
+any bin/sf-act
+any bin/sf-ship
+any bin/sf-stop
+any lib/factory.sh
+any lib/merge-gates
+any skills/foreman/*
+any skills/review/*
+any skills/verify/*
+any scripts/check
+any test/run

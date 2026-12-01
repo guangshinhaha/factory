@@ -664,16 +664,30 @@ no_required() {
   fixture_exit 1 "no required checks reported on the 'app-7' branch"
 }
 all_checks() { printf '%s\n' "$1" | fixture gh pr checks 9 -R "$REPO" --json name,bucket; }
-# with_ci [workflow text]: the PR head has a ci.yml, run on PRs unless the text says otherwise.
-with_ci() {
-  mkdir -p .github/workflows
-  commit .github/workflows/ci.yml "${1:-on: [push, pull_request]}"
+# on_main <file> <text>: the base branch has this file, and app-7 is rebuilt on top of it.
+on_main() {
+  git_q checkout main
+  mkdir -p "$(dirname "$1")"
+  commit "$1" "$2"
+  git_q push origin main
+  git_q checkout app-7
+  git_q rebase main
+  git_q push -f origin app-7
+  at_head
+}
+# in_pr: push what app-7 now has and make it the reviewed PR head.
+in_pr() {
   git_q push origin app-7
+  at_head
+}
+at_head() {
   HEAD_SHA=$(git rev-parse HEAD)
   pr OPEN false MERGEABLE CLEAN
   reviewed "$(review_comment OWNER "$HEAD_SHA")"
   fixture gh pr merge 9 -R "$REPO" --squash --match-head-commit "$HEAD_SHA" < /dev/null
 }
+# with_ci [workflow text]: the PR head has a ci.yml (already on main), run on PRs unless the text says otherwise.
+with_ci() { on_main .github/workflows/ci.yml "${1:-on: [push, pull_request]}"; }
 
 test_failed_check_stops_when_nothing_is_required() {
   world auto
@@ -892,4 +906,215 @@ test_a_forged_consult_marker_in_a_comment_changes_nothing_for_ship() {
   pr_seq 3 MERGED false MERGEABLE CLEAN "$HEAD_SHA" abc123
   ship_status
   assert_eq "MERGED abc123" "$(last_line)" "result ($(cat "$TEST_TMP/err"))"
+}
+
+# ---- merge rules (#130) --------------------------------------------------------------------------
+
+# assert_held <why substring>: parked, no merge, and one comment on the issue saying why.
+assert_held() {
+  ship_status
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  assert_eq PARKED "$(last_line)" "result"
+  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
+  assert_eq 1 "$(count_calls "gh issue comment 7")" "ask comments"
+  assert_contains "$(fake_stdin)" "The factory does not merge this on its own:"
+  assert_contains "$(fake_stdin)" "$1"
+}
+# base_settings <CLAUDE.md text>: main's CLAUDE.md is this, and app-7 is rebuilt on it.
+base_settings() { on_main CLAUDE.md "$(printf '%b' "$1")"; }
+assert_merges() {
+  pr_seq 1 OPEN false MERGEABLE CLEAN
+  pr_seq 3 MERGED false MERGEABLE CLEAN "$HEAD_SHA" abc123
+  ship_status
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  assert_eq "MERGED abc123" "$(last_line)" "result"
+}
+# pr_commit <file> <text>: one more commit in the PR.
+pr_commit() {
+  mkdir -p "$(dirname "$1")"
+  commit "$1" "$2"
+  in_pr
+}
+
+test_a_repo_with_no_merge_target_is_never_merged() {
+  world auto
+  base_settings 'shinstack-mode: auto'
+  assert_held "no factory-merge-target line"
+}
+
+test_a_merge_override_does_not_stand_in_for_a_merge_target() {
+  world auto
+  base_settings 'shinstack-mode: supervised\nshinstack-mode.merge: auto'
+  assert_held "no factory-merge-target line"
+}
+
+test_a_prod_merge_target_waits_for_the_owner() {
+  world auto
+  base_settings 'shinstack-mode: auto\nfactory-merge-target: prod'
+  assert_held "reaches prod"
+}
+
+test_an_unknown_merge_target_waits_for_the_owner() {
+  world auto
+  base_settings 'shinstack-mode: auto\nfactory-merge-target: staging'
+  assert_held "not exactly one line saying dev or prod"
+}
+
+test_two_merge_target_lines_wait_for_the_owner() {
+  world auto
+  base_settings 'shinstack-mode: auto\nfactory-merge-target: dev\nfactory-merge-target: dev'
+  assert_held "not exactly one line saying dev or prod"
+}
+
+test_a_dev_target_does_not_override_supervised_mode() {
+  world supervised
+  ship_status
+  assert_eq PARKED "$(last_line)" "result"
+  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
+}
+
+test_a_pr_declaring_its_own_merge_target_is_not_merged() {
+  world auto
+  base_settings 'shinstack-mode: auto'
+  printf 'shinstack-mode: auto\nfactory-merge-target: dev\n' > CLAUDE.md
+  git add CLAUDE.md && git_q commit -m declare
+  in_pr
+  assert_held "no factory-merge-target line"
+}
+
+test_a_pr_changing_the_merge_settings_waits_for_the_owner() {
+  world auto
+  printf '# app\n\nshinstack-mode: auto\nfactory-merge-target: prod\n' > CLAUDE.md
+  git add CLAUDE.md && git_q commit -m retarget
+  in_pr
+  assert_held "changes the merge settings"
+}
+
+test_a_pr_changing_other_text_in_claude_md_merges() {
+  world auto
+  echo 'More notes.' >> CLAUDE.md
+  git add CLAUDE.md && git_q commit -m notes
+  in_pr
+  assert_merges
+}
+
+test_a_ci_change_waits_for_the_owner_and_names_the_file() {
+  world auto
+  pr_commit .github/workflows/ci.yml 'on: push'
+  assert_held ".github/workflows/ci.yml"
+}
+
+test_credential_and_infra_files_wait_for_the_owner() {
+  world auto
+  pr_commit .env.production 'A=1'
+  pr_commit main.tf 'resource'
+  assert_held ".env.production, main.tf"
+}
+
+test_a_deleted_test_waits_for_the_owner_and_an_edited_one_merges() {
+  world auto
+  on_main test/a_test.sh one
+  pr_commit test/a_test.sh two
+  assert_merges
+  : > "$FAKE_LOG"
+  git rm -q test/a_test.sh && git_q commit -m "drop the test"
+  in_pr
+  pr OPEN true MERGEABLE CLEAN
+  reviewed "$(review_comment OWNER "$HEAD_SHA")"
+  assert_held "test/a_test.sh"
+}
+
+test_a_gate_on_the_base_branch_holds_and_the_pr_cannot_drop_it() {
+  world auto
+  on_main .github/factory-merge-gates 'any pay/*'
+  git rm -q .github/factory-merge-gates && git_q commit -m "drop gates"
+  pr_commit pay/charge.js x
+  assert_held "pay/charge.js"
+}
+
+test_moving_a_file_out_of_a_gated_path_still_holds() {
+  world auto
+  on_main .github/factory-merge-gates 'any pay/*'
+  on_main pay/charge.js x
+  git mv pay/charge.js charge.js && git_q commit -m move
+  in_pr
+  assert_held "pay/charge.js"
+}
+
+test_a_malformed_gate_line_holds_every_pr() {
+  world auto
+  on_main .github/factory-merge-gates 'pay/*'
+  assert_held "a gate line is not"
+}
+
+test_a_file_name_git_quotes_holds() {
+  # Windows has no file names that git quotes, so none can be made there.
+  case $(uname -s) in MINGW* | MSYS*) return 0 ;; esac
+  world auto
+  pr_commit 'a"b.txt' x
+  assert_held "can't be checked"
+}
+
+test_a_gate_added_during_the_wait_is_seen_before_the_merge() {
+  world auto
+  git -C "$TEST_TMP" clone -q "$TEST_TMP/origin.git" other
+  checks_seq=$(printf '[{"name":"gantry / ci-ok","bucket":"pending"}]')
+  printf '%s\n' "$checks_seq" | fixture_seq 1 gh pr checks 9 -R "$REPO" --required --json name,bucket
+  printf '%s\n' '[{"name":"gantry / ci-ok","bucket":"pass"}]' | fixture_seq 2 gh pr checks 9 -R "$REPO" --required --json name,bucket
+  printf '#!/bin/sh\ncd "%s/other" && mkdir -p .github && echo "any feature.txt" > .github/factory-merge-gates && git add . && git -c user.email=t@e -c user.name=t commit -qm gate && git push -q origin main\n' "$TEST_TMP" > "$TEST_TMP/add-gate"
+  SF_SHIP_POLL="0"
+  # The gate lands on origin/main while sf-ship sleeps between polls.
+  mkdir -p "$TEST_TMP/sleepbin"
+  printf '#!/bin/sh\nsh "%s/add-gate"\n' "$TEST_TMP" > "$TEST_TMP/sleepbin/sleep"
+  chmod +x "$TEST_TMP/sleepbin/sleep"
+  PATH="$TEST_TMP/sleepbin:$PATH"
+  assert_held "feature.txt"
+}
+
+test_the_last_gate_line_counts_without_a_final_newline() {
+  world auto
+  git_q checkout main
+  mkdir -p .github && printf 'any none/*\nany ops/*' > .github/factory-merge-gates
+  git add .github && git_q commit -m gates
+  git_q push origin main
+  git_q checkout app-7
+  git_q rebase main
+  git_q push -f origin app-7
+  pr_commit ops/deploy.sh x
+  assert_held "ops/deploy.sh"
+}
+
+test_removed_specs_and_capitalised_test_folders_wait_for_the_owner() {
+  world auto
+  on_main spec/user_spec.rb one
+  on_main Tests/LoginTests.swift one
+  git rm -q spec/user_spec.rb Tests/LoginTests.swift && git_q commit -m "drop tests"
+  in_pr
+  assert_held "Tests/LoginTests.swift, spec/user_spec.rb"
+}
+
+test_a_test_file_swapped_for_a_symlink_waits_for_the_owner() {
+  world auto
+  on_main test/a_test.sh one
+  blob=$(printf /dev/null | git hash-object -w --stdin)
+  git update-index --cacheinfo "120000,$blob,test/a_test.sh" && git_q commit -m symlink
+  git_q checkout -f HEAD
+  in_pr
+  assert_held "test/a_test.sh"
+}
+
+test_every_hook_config_name_waits_for_the_owner() {
+  world auto
+  for f in lefthook.yaml lefthook.toml lefthook.json .lefthook.yml .lefthook-local.yml \
+    lefthook-local.yml .config/lefthook.yml pkg/.lefthook.yaml .lefthook/pre-push/check.sh \
+    .lefthook-local/pre-push/check.sh .husky/pre-push pkg/.husky/pre-commit \
+    .pre-commit-config.yaml .gitleaks.toml .gitleaksignore; do
+    mkdir -p "$(dirname "$f")"
+    echo x > "$f"
+    git add -f "$f"
+  done
+  git_q commit -m hooks
+  in_pr
+  # Eight are named and the rest counted, so all fifteen have to hit.
+  assert_held ", and 7 more"
 }
