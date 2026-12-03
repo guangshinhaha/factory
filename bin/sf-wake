@@ -1,0 +1,77 @@
+#!/bin/sh
+# shellcheck disable=SC2016 # jq programs in single quotes
+# sf-wake: decide whether a station's completion wake runs a foreman fire (#164), and hand sf-heartbeat
+# the scheduled task's prompt as it stands now. It reads files the wake already has and makes no call.
+# Usage: sf-wake owner/repo prompt-out page.json < tasks.json
+#   stdin is the wake's one list_scheduled_tasks result, unchanged: {"tasks":[{"scheduledTaskId","title",
+#   "prompt","enabled","boundThreadId",...}]}. page.json is a t3_thread_list page from this wake; its
+#   currentThreadId is the thread the wake runs in.
+#
+# A wake fires only for the repo's scheduled task (title factory-<owner>/<repo>) that is bound to this
+# thread and enabled. So disabling the task stops wakes as well as the timer, and a foreman run by
+# hand in another thread never fires on its stations' wakes: T3 runs one run at a time per thread,
+# and only that keeps two fires from requesting the same station.
+#
+# Prints one line:
+#   wake: fire: scheduled task <id> is enabled and bound to this thread
+#   wake: skip: <why>
+# Exit 0: fire; the task's prompt is in prompt-out. 1: skip, or an input not read; prompt-out is not
+# written, and the timer stays the backstop. 2: bad arguments.
+set -u
+
+me=sf-wake
+root=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=lib/factory.sh
+. "$root/lib/factory.sh"
+need_jq
+
+usage="usage: sf-wake owner/repo prompt-out page.json < tasks.json"
+[ $# -eq 3 ] || usage_error "$usage"
+repo=$1 out=$2 page=$3
+case "$repo" in
+  */*) ;;
+  *) usage_error "repo [$repo] is not owner/repo" ;;
+esac
+rm -f "$out" || die "earlier prompt not removed: $out"
+
+skip() {
+  echo "wake: skip: $1"
+  exit 1
+}
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/sf-wake.XXXXXX") || die "temp dir not created"
+trap 'rm -rf "$tmp"' EXIT
+
+cat > "$tmp/tasks" || die "scheduled tasks not read"
+here=$(jq_lf -r 'if type == "object" and (.currentThreadId | type) == "string" and .currentThreadId != ""
+    then .currentThreadId else error("shape") end' "$page" 2> /dev/null) \
+  || skip "the thread page names no currentThreadId: $page"
+jq -e 'type == "object" and (.tasks | type) == "array"' "$tmp/tasks" > /dev/null 2>&1 \
+  || skip "stdin is not a list_scheduled_tasks result"
+
+# One line: the matching task's state, or why there is none.
+pick=$(jq_lf -r --arg t "factory-$repo" --arg here "$here" '
+    [.tasks[] | objects | select(.title == $t)] as $mine
+    | [$mine[] | select(.boundThreadId == $here)] as $bound
+    | if ($mine | length) == 0 then "none"
+      elif ($bound | length) == 0 then "elsewhere"
+      elif ($bound | length) > 1 then "several"
+      elif ($bound[0].enabled != true) then "disabled \($bound[0].scheduledTaskId)"
+      elif ($bound[0].prompt | type) != "string" or $bound[0].prompt == "" then "noprompt \($bound[0].scheduledTaskId)"
+      else "fire \($bound[0].scheduledTaskId)" end' "$tmp/tasks") || die "scheduled tasks not read"
+id=${pick#* }
+case $pick in
+  none) skip "no scheduled task factory-$repo in this project" ;;
+  elsewhere) skip "this thread is not the bound thread of scheduled task factory-$repo" ;;
+  several) skip "more than one scheduled task factory-$repo is bound to this thread" ;;
+  disabled\ *) skip "scheduled task $id is disabled" ;;
+  noprompt\ *) skip "scheduled task $id has no prompt" ;;
+  fire\ *) ;;
+  *) die "scheduled tasks not read" ;;
+esac
+
+jq_lf -j --arg t "factory-$repo" --arg here "$here" \
+  '.tasks[] | objects | select(.title == $t and .boundThreadId == $here) | .prompt' "$tmp/tasks" > "$tmp/prompt" \
+  || die "prompt not read from scheduled task $id"
+mv "$tmp/prompt" "$out" || die "prompt not written: $out"
+echo "wake: fire: scheduled task $id is enabled and bound to this thread"
