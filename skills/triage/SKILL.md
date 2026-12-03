@@ -75,7 +75,7 @@ Only a reply Shin types in this chat after the batch authorises a write. The lau
 - Before each row, read the issue again. Closed, labelled since the batch, or its body or a person's comment changed: don't write; show what changed. Comments whose first line starts `factory:` (the batch's own marker is one) don't count.
 - **ready:** put the drafted Done when in `## Done when` (keep one the issue already has unless the batch showed a replacement), settled calls in `## Decided`, and `Depends on #N`; leave the rest of the body as it was. Show the change, `gh issue edit <n> -R <repo> --body-file <file>`, then `--add-label ready`. A failed body edit means no `ready`.
 - **icebox:** `--add-label icebox`.
-- **unready** (a stale or auto-readied row): `--remove-label ready`. If a station thread for the issue is running now, say so and ask again first: removing the label stops that run midway.
+- **unready** (a stale or auto-readied row): `--remove-label ready`; for an auto-readied row, `--remove-label ready,auto-readied`, which frees the in-flight slot (sf-ship still parks its PR from the timeline). If a station thread for the issue is running now, say so and ask again first: removing the label stops that run midway.
 - **skip:** nothing.
 
 Finish with one line per row the reply named, and the count left unanswered.
