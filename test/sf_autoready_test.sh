@@ -33,7 +33,11 @@ world() {
   cd "$TEST_TMP" || fail "test dir not entered"
 }
 
-visibility() { printf '{"private":%s,"visibility":"%s","default_branch":"main"}\n' "$([ "$1" = private ] && echo true || echo false)" "$1" | fixture gh api "repos/$REPO"; }
+visibility() {
+  vp=false
+  if [ "$1" = private ]; then vp=true; fi
+  printf '{"private":%s,"visibility":"%s","default_branch":"main"}\n' "$vp" "$1" | fixture gh api "repos/$REPO"
+}
 claude_md() { printf '%s\n' "$1" | fixture gh api -H "$RAW" "repos/$REPO/contents/CLAUDE.md?ref=main"; }
 open_issues() { printf '%s\n' "$1" | fixture gh api "repos/$REPO/issues?state=open&per_page=100" --paginate; }
 comments() { printf '%s\n' "$1" | fixture gh api "repos/$REPO/issues/comments?per_page=100" --paginate; }
@@ -109,12 +113,13 @@ test_an_owner_issue_with_a_done_when_is_readied_with_label_and_marker() {
   assert_eq 0 "$(count_calls "gh issue edit 7 -R $REPO --body-file -")" "body edits"
 }
 
-test_a_public_repo_readies_an_issue_the_owner_wrote() {
+test_a_public_or_internal_repo_never_auto_readies() {
   world
-  visibility public
   open_issues "[$(issue 7)]"
-  autoready ready "$REPO" 7
-  assert_eq "READIED #7" "$last" "ready result"
+  for v in public internal; do
+    visibility "$v"
+    assert_off "not private; auto-ready serves private repos only until follow-up issues are marked (#177)"
+  done
 }
 
 test_a_drafted_done_when_in_a_private_repo_is_written_before_the_label() {
@@ -132,7 +137,7 @@ test_a_drafted_done_when_in_a_private_repo_is_written_before_the_label() {
   # Marker comment, then body, then labels.
   order=$(grep -n -e 'gh issue comment 7' -e "gh issue edit 7 -R $REPO --body-file -" -e 'add-label auto-readied,ready' "$FAKE_LOG" | cut -d: -f1 | paste -sd , -)
   first=${order%%,*} rest=${order#*,}
-  [ "$first" -lt "${rest%%,*}" ] && [ "${rest%%,*}" -lt "${rest#*,}" ] || fail "write order: $order"
+  if [ "$first" -ge "${rest%%,*}" ] || [ "${rest%%,*}" -ge "${rest#*,}" ]; then fail "write order: $order"; fi
 }
 
 test_decided_product_calls_in_a_private_repo_clear_an_open_section() {
@@ -234,27 +239,12 @@ test_old_untrusted_and_copied_markers_do_not_count_toward_the_cap() {
 
 # ---- the issue ------------------------------------------------------------------------------
 
-test_a_public_repo_refuses_an_issue_the_owner_did_not_write() {
+test_an_issue_the_owner_did_not_write_is_refused() {
   world
-  visibility public
   for a in CONTRIBUTOR MEMBER COLLABORATOR NONE; do
     open_issues "[$(issue 7 '' "$a")]"
     assert_refused "written by a $a author, not the owner" 7
   done
-}
-
-test_a_private_repo_also_refuses_an_issue_the_owner_did_not_write() {
-  world
-  open_issues "[$(issue 7 '' COLLABORATOR)]"
-  assert_refused "not the owner" 7
-}
-
-test_a_station_follow_up_never_qualifies_in_a_public_repo() {
-  world
-  visibility public
-  open_issues "[$(issue 7 '' OWNER "$FU_BODY"),$(issue 2 ready)]"
-  timeline 2 '[{"event":"labeled","label":{"name":"ready"},"created_at":"2026-11-01T00:00:00Z"}]'
-  assert_refused "station follow-up; in a public repo only issues the owner wrote qualify" 7
 }
 
 test_a_follow_up_of_an_auto_readied_parent_never_qualifies() {
@@ -286,21 +276,6 @@ test_a_follow_up_whose_parent_was_never_readied_or_is_unnamed_is_refused() {
 <!-- factory:{kind: follow-up} -->"
   open_issues "[$(issue 7 '' OWNER "$bad")]"
   assert_refused "names no parent issue" 7
-}
-
-test_a_drafted_done_when_or_decided_calls_never_qualify_in_a_public_repo() {
-  world
-  visibility public
-  open_issues "[$(issue 7 '' OWNER 'Make the list sortable.')]"
-  assert_refused "drafted does not qualify in a public repo" 7 --done-when "$(file dw '- It sorts.')"
-  open_issues "[$(issue 7)]"
-  assert_refused "decided do not qualify in a public repo" 7 --decided "$(file picks '- Ascending.')"
-  open_issues "[$(issue 7 '' OWNER "$DW
-
-## Open questions
-
-- Which order?")]"
-  assert_refused "open product calls" 7
 }
 
 test_an_issue_without_a_done_when_is_refused_and_one_with_is_not_redrafted() {
@@ -368,6 +343,21 @@ weakening tests or CI|Lower the coverage threshold to 60%.
 weakening tests or CI|Make the CI job optional.
 merge checks|Relax the merge gates for docs PRs.
 merge checks|Turn off branch protection on main.
+prod deploys|The feature goes live for real users.
+prod deploys|Push the release to the customer-facing server.
+spending or credentials|Add the SSH key for the build box.
+spending or credentials|Rotate the Stripe keys.
+spending or credentials|Buy a domain for the docs site.
+spending or credentials|Upgrade the hosting plan.
+deleting or migrating real data|Erase stale user rows from the live database.
+deleting or migrating real data|Remove inactive user accounts.
+deleting or migrating real data|Clear the orders table.
+weakening tests or CI|Mark the flaky suite as allowed to fail.
+weakening tests or CI|Relax the assertion thresholds.
+weakening tests or CI|Set continue-on-error on the lint job.
+merge checks|Let the bot approve its own PRs.
+merge checks|Auto-merge PRs without review.
+merge checks|sf-ship parks less often.
 CASES
   # The factory's own text is scanned too, and decided picks.
   open_issues "[$(issue 7 '' OWNER 'Make the list sortable.')]"
@@ -405,4 +395,68 @@ test_a_failed_read_exits_2_and_writes_nothing() {
   fixture_exit 1 "gh: Server Error (HTTP 500)"
   autoready check "$REPO"
   assert_eq 2 "$status" "exit status on a CLAUDE.md read failure"
+}
+
+# ---- review fixes ------------------------------------------------------------------------------
+
+# marker_on <issue> <association> <created_at>: an auto-ready marker comment posted on <issue>.
+marker_on() {
+  marker_comment "$2" "$3" | jq -c --arg u "https://api.github.com/repos/$REPO/issues/$1" '. + {issue_url: $u}'
+}
+
+test_a_needs_shin_issue_named_by_an_auto_ready_marker_turns_auto_ready_off_without_its_label() {
+  world
+  open_issues "[$(issue 7),$(issue 4 needs-shin)]"
+  comments "[$(marker_on 4 OWNER 2026-11-01T00:00:00Z)]"
+  assert_off "auto-readied #4 stopped as needs-shin"
+}
+
+test_a_ready_issue_named_by_an_auto_ready_marker_is_in_flight_without_its_label() {
+  world
+  open_issues "[$(issue 7),$(issue 4 ready)]"
+  comments "[$(marker_on 4 OWNER 2026-11-01T00:00:00Z)]"
+  assert_off "cap: #4 already auto-readied and in flight"
+}
+
+test_unready_removing_both_labels_frees_the_in_flight_slot() {
+  world
+  # Triage's unready on an auto-readied row removes ready and auto-readied; the marker stays.
+  open_issues "[$(issue 7),$(issue 4 bug)]"
+  comments "[$(marker_on 4 OWNER 2026-11-01T00:00:00Z)]"
+  autoready check "$REPO" 7
+  assert_eq "ELIGIBLE #7" "$last" "issue check ($(cat "$TEST_TMP/err"))"
+}
+
+test_an_opt_in_line_inside_a_code_fence_does_not_count() {
+  world
+  open_issues "[$(issue 7)]"
+  # shellcheck disable=SC2016 # the backticks are a Markdown code fence
+  claude_md "$(printf '# app\n\n```\nfactory-auto-ready: true\n```\n')"
+  assert_off "no factory-auto-ready line"
+  claude_md "$(printf '~~~\nfactory-auto-ready: false\n~~~\nfactory-auto-ready: true\n')"
+  autoready check "$REPO"
+  assert_eq ON "$last" "fenced example next to a real line"
+}
+
+test_a_done_when_heading_with_a_colon_counts() {
+  world
+  body='Fix it.
+
+## Done when:
+
+- It works.'
+  open_issues "[$(issue 7 '' OWNER "$body")]"
+  autoready check "$REPO" 7
+  assert_eq "ELIGIBLE #7" "$last" "issue check"
+  assert_refused "already has a Done when" 7 --done-when "$(file dw '- Another.')"
+}
+
+test_a_follow_up_marker_split_over_two_lines_is_still_a_follow_up() {
+  world
+  body="$DW
+"'<!-- factory:{"kind":"follow-up",
+"parent":2} -->'
+  open_issues "[$(issue 7 '' OWNER "$body")]"
+  timeline 2 '[]'
+  assert_refused "follow-up of #2, which the owner never readied" 7
 }
