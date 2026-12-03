@@ -1,0 +1,160 @@
+#!/bin/sh
+# sf-reclaim: remove the build output of idle factory worktrees, and warn when the disk is nearly full
+# (#173). The factory:foreman agent runs it from the repo's main checkout on every fire, after sf-act.
+# Usage: sf-reclaim [--repo owner/repo]
+#
+# The repo declares its build folders in CLAUDE.md on origin's default branch, as one line of paths
+# relative to the repo root, e.g. `factory-build-dirs: shell/src-tauri/target web/node_modules`.
+# The line is read from origin's default branch only, never from a worktree, so a PR can't widen it
+# before it merges. A folder is removed only when all of these hold:
+#   - the worktree is a factory worktree of this repo: listed by git, not the main checkout, directly in
+#     <checkout>.worktrees/, on a factory branch (<name>-<n> or debrief-<name>-<n>);
+#   - no worker uses the worktree or may soon (orch_worktree_idle; no thread snapshot: nothing removed);
+#   - the path is relative with no `.`, `..` or `.git` part, and no part of it is a symbolic link;
+#   - git ignores the folder and tracks no file in it.
+# Undeclared ignored files (.env, local config) are never touched.
+#
+# Prints `reclaimed <path>` for each removed folder, then `disk low: <n> MB free on <dir>` when less
+# than SF_DISK_LOW_MB (2048) MB is free where the checkout lives (POSIX `df -P`).
+# Exit 0: done (a worktree in use is not a failure). 1: something could not be checked or removed, or
+# the CLAUDE.md line is malformed (nothing removed). 2: bad arguments.
+set -u
+
+me=sf-reclaim
+root=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=lib/factory.sh
+. "$root/lib/factory.sh"
+# shellcheck source=lib/orch.sh
+. "$root/lib/orch.sh"
+
+SF_DISK_LOW_MB=2048
+
+repo=''
+while [ $# -gt 0 ]; do
+  [ $# -ge 2 ] || usage_error "$1 needs a value"
+  case "$1" in
+    --repo) repo=$2 ;;
+    *) usage_error "unknown argument: $1" ;;
+  esac
+  shift 2
+done
+need_jq
+repo=$(resolve_repo "$repo") || exit 2
+name=${repo#*/}
+main=$(pwd -P)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/sf-reclaim.XXXXXX") || die "temp dir not created"
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' INT TERM HUP
+
+log() { echo "$me: $*" >&2; }
+status=0
+
+# disk_check: the low-disk line, when free space where the checkout lives is under the limit.
+disk_check() {
+  free_kb=$(df -Pk "$main" 2> /dev/null | awk 'NR == 2 { print $4 }')
+  is_number "$free_kb" || { log "free disk space at $main not read (df -P printed no number)"; status=1; return; }
+  [ "$free_kb" -ge $((SF_DISK_LOW_MB * 1024)) ] || echo "disk low: $((free_kb / 1024)) MB free on $main"
+}
+
+# build_dirs: the declared folders, one per line, from CLAUDE.md on origin's default branch. Exit 1 for a
+# malformed, repeated or unsafe line, naming it.
+build_dirs() {
+  def=$(git -C "$main" symbolic-ref -q --short refs/remotes/origin/HEAD) \
+    || { echo "origin's default branch not known (refs/remotes/origin/HEAD)"; return 1; }
+  git -C "$main" show "$def:CLAUDE.md" 2> /dev/null | LC_ALL=C tr -d '\r' > "$tmp/claude.md" || :
+  # Anything that starts like the key (a bullet, another case, a missing dash) is held to the strict form.
+  LC_ALL=C grep -aEi '^[^a-z]*factory[-_]?build[-_]?dirs' "$tmp/claude.md" > "$tmp/lines" || :
+  [ -s "$tmp/lines" ] || return 0
+  [ "$(wc -l < "$tmp/lines" | tr -d ' ')" = 1 ] || { echo "CLAUDE.md on $def repeats factory-build-dirs"; return 1; }
+  IFS= read -r bl < "$tmp/lines"
+  case $bl in
+    factory-build-dirs:*) ;;
+    *) echo "CLAUDE.md line [$bl] is not factory-build-dirs: <path> [<path>...]"; return 1 ;;
+  esac
+  set -f
+  # shellcheck disable=SC2086 # split the paths on blanks; globbing is off
+  set -- ${bl#factory-build-dirs:}
+  set +f
+  [ $# -gt 0 ] || { echo "CLAUDE.md line [$bl] names no path"; return 1; }
+  for d in "$@"; do
+    case $d in
+      '' | /* | */ | *//* | -* | *[!A-Za-z0-9._/-]*) echo "CLAUDE.md line [$bl]: [$d] is not a plain relative path"; return 1 ;;
+    esac
+    case /$d/ in
+      */./* | */../* | */.git/* | */-*) echo "CLAUDE.md line [$bl]: [$d] has a ., .., .git or dash-led part"; return 1 ;;
+    esac
+    printf '%s\n' "$d"
+  done
+}
+
+# factory_worktrees: the paths of this repo's factory worktrees, one per line (see the header).
+factory_worktrees() {
+  git -C "$main" worktree list --porcelain > "$tmp/wt" 2> /dev/null || { log "git worktrees not listed (git worktree list failed)"; return 1; }
+  first=$(sed -n '1s/^worktree //p' "$tmp/wt")
+  [ "$(cd "$first" 2> /dev/null && pwd -P)" = "$main" ] || { log "$main is not the repo's main checkout; nothing reclaimed"; return 1; }
+  parent=$(cd "$(dirname "$main")/$(basename "$main").worktrees" 2> /dev/null && pwd -P) || return 0
+  awk '/^worktree / { w = substr($0, 10) } /^branch refs\/heads\// { print substr($0, 19) " " w }' "$tmp/wt" \
+    | while IFS=' ' read -r b w; do
+      n=${b##*-}
+      is_number "$n" || continue
+      case $b in "$name-$n" | "debrief-$name-$n") ;; *) continue ;; esac
+      [ "$(cd "$w" 2> /dev/null && pwd -P)" = "$parent/$(basename "$w")" ] || continue
+      printf '%s\n' "$w"
+    done
+}
+
+# no_link_on <worktree> <dir>: no part of <dir> under the worktree is a symbolic link.
+no_link_on() {
+  nl_p=$1
+  nl_rest=$2/
+  while [ -n "$nl_rest" ]; do
+    nl_p=$nl_p/${nl_rest%%/*}
+    nl_rest=${nl_rest#*/}
+    [ ! -L "$nl_p" ] || return 1
+  done
+}
+
+# reclaim <worktree> <dir>: remove the folder if it is safe to (see the header).
+reclaim() {
+  t=$1/$2
+  [ -e "$t" ] || [ -L "$t" ] || return 0
+  no_link_on "$1" "$2" || { log "$t kept: a part of its path is a symbolic link"; return 0; }
+  [ -d "$t" ] || { log "$t kept: not a folder"; return 0; }
+  { real_w=$(cd "$1" && pwd -P) && real_t=$(cd "$t" && pwd -P); } || { log "$t not read"; status=1; return 0; }
+  case $real_t in "$real_w"/?*) ;; *) log "$t kept: it resolves outside the worktree"; return 0 ;; esac
+  git -C "$1" check-ignore -q -- "$2/" 2> /dev/null || { log "$t kept: git does not ignore it"; return 0; }
+  # git already reports a folder holding a tracked file as not ignored; this backs that up.
+  tracked=$(git -C "$1" ls-files -- "$2" 2> /dev/null) || { log "$t not checked for tracked files"; status=1; return 0; }
+  [ -z "$tracked" ] || { log "$t kept: git tracks files in it"; return 0; }
+  rm -rf -- "$t" || { log "$t not removed"; status=1; return 0; }
+  echo "reclaimed $t"
+}
+
+dirs=$(build_dirs) || { log "$dirs; nothing reclaimed"; status=1; dirs=''; }
+if [ -n "$dirs" ]; then
+  wts=$(factory_worktrees) || status=1
+  # Only a worktree that holds a declared folder costs a read of the records.
+  printf '%s\n' "$wts" | while IFS= read -r w; do
+    [ -n "$w" ] || continue
+    printf '%s\n' "$dirs" | while IFS= read -r d; do
+      if [ -e "$w/$d" ] || [ -L "$w/$d" ]; then printf '%s\n' "$w"; break; fi
+    done
+  done > "$tmp/candidates"
+  while IFS= read -r w; do
+    ir=0
+    orch_worktree_idle "$w" 2> "$tmp/err" || ir=$?
+    if [ "$ir" -eq 3 ]; then
+      log "$(sed -n 1p "$tmp/err"); build output kept"
+      continue
+    elif [ "$ir" -ne 0 ]; then
+      log "worktree $w kept: $(sed -n 1p "$tmp/err")"
+      status=1
+      break
+    fi
+    while IFS= read -r d; do reclaim "$w" "$d"; done << EOF
+$dirs
+EOF
+  done < "$tmp/candidates"
+fi
+disk_check
+exit "$status"
