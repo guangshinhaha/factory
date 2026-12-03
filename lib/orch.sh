@@ -38,7 +38,8 @@
 #   orch_worktree_ps                every worktree. Prints Result {"worktrees":[{...}]} (the shape sf-state checks).
 #   orch_worktree_create <name> <main> <base> <branch> <issue>   a worktree of the repo at <main> on a new
 #                                   branch for the issue. Output unused.
-#   orch_worktree_rm <worktree>     remove it, and its branch when merged. Output unused.
+#   orch_worktree_rm <worktree>     remove it, and its branch when merged. Output unused. Exit 3: kept,
+#                                   because a worker still uses it (not a failure; try again next fire).
 # Schedule (the foreman's own scheduled task, #161):
 #   orch_schedule_set <task> <everyMs> <was>   set scheduled task <task> to fire every <everyMs> ms, with the
 #                                   new prompt on stdin; <was> is the interval it has now, kept if the

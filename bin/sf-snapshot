@@ -8,7 +8,11 @@
 #   Writes $FACTORY_T3_THREADS: {"total","threads":[{"id","title","status","updatedAt","lastMessage"}]}.
 #   total is the largest any page names; a thread on two pages keeps its newest row.
 # Prints `threads: <held> of <total>`, then one `unposted <issue> <dispatch> <threadId>` line per
-# dispatch with a completed or idle thread and no result marker on its issue.
+# dispatch with a completed or idle thread and no result marker on its issue, then one
+# `settle <issue> <dispatch> <threadId>` line per station thread to settle (#168): its turn is over,
+# its dispatch has a result marker on its issue, T3 says an agent made it (`createdBy` "agent") and it
+# is not settled yet (`settled` false). A row without those two fields is never settled, and a thread
+# without a `[t3.<n>....]` tag (the foreman's own, a triage batch, one a person made) never matches.
 # Exit 0: the snapshot is written. 1: a page or a read failed, or the pages hold fewer threads than
 # total; nothing on stdout and no snapshot file. 2: bad arguments.
 set -u
@@ -47,32 +51,38 @@ done
 jq -es 'map(.projectId) | unique | length == 1' "$tmp/pages" > /dev/null || die "pages of more than one project"
 
 # A page read later can hold a thread again (the list moves while it is read): keep its newest row.
-jq -cs '{total: (map(.total) | max),
-    threads: [map(.threads[]) | group_by(.threadId)[] | max_by(.updatedAt)
-      | {id: .threadId, title, status, updatedAt, lastMessage: (.lastMessage // null)}]}' \
-  "$tmp/pages" > "$tmp/snapshot" || die "pages not joined"
+# $tmp/rows keeps T3's whole rows for the settle rule; the snapshot keeps the fields the adapter reads.
+jq -cs '{total: (map(.total) | max), rows: [map(.threads[]) | group_by(.threadId)[] | max_by(.updatedAt)]}' \
+  "$tmp/pages" > "$tmp/rows" || die "pages not joined"
+jq -c '{total, threads: [.rows[] | {id: .threadId, title, status, updatedAt, lastMessage: (.lastMessage // null)}]}' \
+  "$tmp/rows" > "$tmp/snapshot" || die "pages not joined"
 counts=$(jq_lf -r '"\(.threads | length) \(.total)"' "$tmp/snapshot") || die "joined pages not counted"
 held=${counts% *} total=${counts#* }
 [ "$held" -ge "$total" ] || die "thread snapshot cut short: $held of $total threads"
 
-# Station threads whose turn is over, one per dispatch. The tag leads the title; an older one ends it.
-jq -c '["completed", "idle"] as $over
-  | def tag: capture("^\\[(?<d>t3\\.(?<n>[0-9]+)\\.[^][ ]+)\\]") // capture("\\[(?<d>t3\\.(?<n>[0-9]+)\\.[^][ ]+)\\]$");
-    [.threads[] | select(.status as $s | $over | index($s)) | . as $t | .title | tag // empty
-      | {n: (.n | tonumber), d: .d, id: $t.id, at: $t.updatedAt}]
-    | group_by(.d) | map(max_by(.at)) | sort_by(.n, .d)' "$tmp/snapshot" > "$tmp/over" || die "station threads not read"
-unposted=
+# Station threads whose turn is over. The tag leads the title; an older one ends it.
+jq -c "$T3_DEFS"'def tag: capture("^\\[(?<d>t3\\.(?<n>[0-9]+)\\.[^][ ]+)\\]") // capture("\\[(?<d>t3\\.(?<n>[0-9]+)\\.[^][ ]+)\\]$");
+    [.rows[] | select(.status as $s | TERMINAL | index($s)) | . as $t | .title | tag // empty
+      | {n: (.n | tonumber), d: .d, id: $t.threadId, at: $t.updatedAt, status: $t.status,
+         open: ($t.createdBy == "agent" and $t.settled == false)}] | sort_by(.n, .d, .id)' "$tmp/rows" > "$tmp/over" \
+  || die "station threads not read"
+lines=
 if [ "$(jq_lf length "$tmp/over")" != 0 ]; then
   unset FACTORY_T3_CACHE
   t3_records || exit 1
-  # A result marker that no longer parses was still posted.
-  unposted=$(jq_lf -rs --slurpfile over "$tmp/over" '. as $records | $over[0][] | . as $t
-    | select(any($records[]; .issue == $t.n and (
+  # unposted: one per dispatch, its newest completed or idle thread, when no result marker is on its
+  # issue. settle: every thread of a dispatch whose result marker is there. A result marker that no
+  # longer parses was still posted.
+  lines=$(jq_lf -rs --slurpfile over "$tmp/over" '. as $records
+    | [$over[0][] | . as $t | . + {posted: any($records[]; .issue == $t.n and (
         (.m.kind? == "result" and .m.dispatch == $t.d)
-        or ((.bad // "") | contains("\"kind\":\"result\"") and contains("\"dispatch\":\"\($t.d)\"")))) | not)
-    | "unposted \($t.n) \($t.d) \($t.id)"' "$FACTORY_T3_CACHE") || die "unposted results not listed"
+        or ((.bad // "") | contains("\"kind\":\"result\"") and contains("\"dispatch\":\"\($t.d)\""))))}] as $ts
+    | ([$ts[] | select(.status == "completed" or .status == "idle")] | group_by(.d) | map(max_by(.at))[]
+        | select(.posted | not) | "unposted \(.n) \(.d) \(.id)"),
+      ($ts[] | select(.posted and .open) | "settle \(.n) \(.d) \(.id)")' "$FACTORY_T3_CACHE") \
+    || die "station threads to post or settle not listed"
 fi
 
 cp "$tmp/snapshot" "$out" || die "snapshot not written: $out"
 printf 'threads: %s of %s\n' "$held" "$total"
-[ -z "$unposted" ] || printf '%s\n' "$unposted"
+[ -z "$lines" ] || printf '%s\n' "$lines"

@@ -130,3 +130,47 @@ test_bad_arguments_exit_2() {
   FACTORY_T3_THREADS='' "$FACTORY_ROOT/bin/sf-snapshot" "$REPO" x.json 2> /dev/null || st=$?
   assert_eq 2 "$st" "no FACTORY_T3_THREADS"
 }
+
+# srow <threadId> <title> <status> <createdBy|-> <settled|->: a row with T3's createdBy and settled
+# fields; `-` leaves a field out.
+srow() {
+  jq -cn --arg i "$1" --arg t "$2" --arg s "$3" --arg c "$4" --arg z "$5" \
+    '{threadId: $i, title: $t, status: $s, updatedAt: "2026-11-30T00:00:00Z"}
+      + (if $c != "-" then {createdBy: $c} else {} end) + (if $z != "-" then {settled: ($z == "true")} else {} end)'
+}
+
+test_a_finished_station_thread_with_a_posted_result_is_settled() {
+  world
+  comment_as OWNER 7 "{\"kind\":\"result\",\"dispatch\":\"$D\",\"outcome\":\"succeeded\",\"body\":\"ok\"}"
+  comment_as OWNER 7 "{\"kind\":\"result\",\"dispatch\":\"$D2\",\"outcome\":\"failed\",\"body\":\"stop\"}"
+  page a.json 2 \
+    "$(srow t1 "[$D] acme/app#7 intake" completed agent false)" \
+    "$(srow t2 "acme/app#7 build [$D2]" failed agent false)"
+  out=$(snap "$TEST_TMP/a.json" | tr -d '\r') || fail "exit $?"
+  assert_eq "threads: 2 of 2
+settle 7 $D t1
+settle 7 $D2 t2" "$out" "stdout"
+}
+
+test_no_thread_is_settled_unless_it_is_an_unsettled_finished_agent_station_thread_with_a_posted_result() {
+  world
+  comment_as OWNER 7 "{\"kind\":\"result\",\"dispatch\":\"$D\",\"outcome\":\"succeeded\",\"body\":\"ok\"}"
+  # A result marker from someone outside the repo, or on another issue, is not a posted result.
+  comment_as NONE 7 "{\"kind\":\"result\",\"dispatch\":\"$D2\",\"outcome\":\"succeeded\"}"
+  comment_as OWNER 8 "{\"kind\":\"result\",\"dispatch\":\"$D2\",\"outcome\":\"succeeded\"}"
+  page a.json 11 \
+    "$(srow t1 "[$D] acme/app#7 intake" completed agent true)" \
+    "$(srow t2 "[$D] acme/app#7 intake" completed user false)" \
+    "$(srow t3 "[$D] acme/app#7 intake" completed - false)" \
+    "$(srow t4 "[$D] acme/app#7 intake" completed agent -)" \
+    "$(srow t5 "[$D] acme/app#7 intake" running agent false)" \
+    "$(srow t6 "[$D] acme/app#7 intake" waiting agent false)" \
+    "$(srow t7 "[$D2] acme/app#7 build" failed agent false)" \
+    "$(srow t8 "factory triage: acme/app" waiting agent false)" \
+    "$(srow t9 "factory triage: acme/app" completed agent false)" \
+    "$(srow t10 "Run factory foreman for acme/app" completed agent false)" \
+    "$(srow t11 "[WIP] notes about [$D] in the middle" completed agent false)"
+  out=$(snap "$TEST_TMP/a.json" | tr -d '\r') || fail "exit $?"
+  # Settled already, made by a person, fields missing, turn not over, no posted result, no station tag.
+  assert_eq "threads: 11 of 11" "$out" "stdout"
+}

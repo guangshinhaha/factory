@@ -644,12 +644,14 @@ test_an_issue_closed_mid_run_abandons_the_run() {
   issues '[]'
   : > "$REQUESTS"
   acts
+  # The cleanup in the same fire waits while the build thread runs (#168).
+  assert_contains "$(cat "$TEST_TMP/err")" "(running) still uses it" "stderr"
   assert_eq failed "$(status_of build)" "build"
   assert_eq "$(dispatch_of build)" "$(requests_of stop | jq -r '.stop.dispatch')" "build worker's stop request"
   assert_eq 0 "$(t3_q '[.tasks[] | select(.status == "ready" or .status == "dispatched" or .status == "pending")] | length')" "open tasks"
   assert_contains "$(result_of build)" '"status":"stop"'
   assert_eq 0 "$(count_calls sf-stop)" "sf-stop calls"
-  assert_eq '[]' "$(sh "$FACTORY_ROOT/bin/sf-state" "$REPO" | jq -c .)" "actions after the abandon"
+  assert_eq '["cleanup"]' "$(sh "$FACTORY_ROOT/bin/sf-state" "$REPO" | jq -c 'map(.action)')" "actions after the abandon"
 }
 
 # Closed between build and gate: the ready gate is abandoned, not left ready forever.
@@ -941,6 +943,60 @@ test_an_abandoned_runs_worktree_is_cleaned_up() {
   acts
   assert_eq "$w" "$(requests_of cleanup | jq -r '.cleanup.worktree')" "cleanup request"
   [ ! -d "$w" ] || fail "abandoned Run's worktree still on disk"
+}
+
+# in_use_by <status>: an abandoned Run's worktree stays while its build thread is <status>, and goes
+# once the thread stopped.
+in_use_by() {
+  st=$1
+  world
+  to_build
+  w=$(wt_path)
+  bd=$(dispatch_of build)
+  thread "$bd" "$st"
+  # Closed before merge: the abandon fails the open tasks and asks once to stop the thread. The
+  # cleanup in that fire waits without asking again: that stop is already in the fire's requests.
+  issues '[]'
+  : > "$REQUESTS"
+  acts
+  assert_contains "$(cat "$TEST_TMP/err")" "thread thr-$bd ($st) still uses it; a stop is already asked this fire" "stderr, abandon fire"
+  assert_eq 1 "$(requests_of stop | wc -l | tr -d ' ')" "stop requests, abandon fire"
+  # The stop never lands: each later fire keeps the worktree and asks again, 3 times at most.
+  for k in 1 2 3; do
+    acts
+    assert_contains "$(cat "$TEST_TMP/err")" "stop asked again ($k of 3)" "stderr, fire $k"
+    assert_eq "$((k + 1))" "$(requests_of stop | grep -c "\"dispatch\":\"$bd\",\"thread\":\"thr-$bd\"")" "stop requests after fire $k"
+  done
+  assert_eq 3 "$(posted_of restop | grep -c 'asking again to stop it')" "restop markers"
+  # Then a person is told, once, and later fires ask nothing and don't fail.
+  acts
+  assert_eq 1 "$(posted_of restop | grep -c 'Stop that thread in T3')" "note for a person"
+  acts
+  assert_contains "$(cat "$TEST_TMP/err")" "a person was told on #7" "stderr, quiet fire"
+  assert_eq 4 "$(requests_of stop | wc -l | tr -d ' ')" "stop requests in all"
+  assert_eq 4 "$(posted_of restop | grep -c "\"kind\":\"restop\"")" "restop markers in all"
+  assert_eq 0 "$(cleanups)" "cleanups while the thread is $st"
+  [ -d "$w" ] || fail "worktree removed while its thread is $st"
+  thread "$bd" interrupted
+  acts
+  assert_eq 1 "$(cleanups)" "cleanups once the thread stopped"
+  [ ! -d "$w" ] || fail "worktree not removed once its thread stopped"
+}
+test_a_worktree_a_running_thread_still_uses_is_never_removed() { in_use_by running; }
+test_a_worktree_a_waiting_thread_still_uses_is_never_removed() { in_use_by waiting; }
+
+test_a_detached_worktree_whose_commits_are_on_no_branch_is_never_removed() {
+  world
+  to_build
+  w=$(wt_path)
+  git -C "$w" checkout -q --detach
+  echo lost > "$w/lost.txt"
+  git -C "$w" add lost.txt
+  git -C "$w" commit -q -m "on no branch"
+  run_done
+  acts
+  assert_eq 0 "$(cleanups)" "cleanups"
+  [ -d "$w" ] || fail "detached worktree removed"
 }
 
 test_unpushed_commits_survive_a_cleanup_because_an_unmerged_branch_is_kept() {

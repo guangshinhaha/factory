@@ -70,6 +70,7 @@ dropped, because `gh` rewrites some escapes on read ([solution](../solutions/gh-
 | `task` | `run`, `task`, `title`, `deps` (ids), `spec` (the brief) | `orch_task_create` |
 | `dispatch` | `task`, `dispatch`, `agent`, `model`, `worktree` | `orch_worker_start` |
 | `redispatch` | `dispatch` (one more request for a missing thread) | `orch_inbox` |
+| `restop` | `dispatch` (one more stop for a thread that keeps a worktree in use; the 4th tells a person) | `orch_worktree_rm` (#168) |
 | `status` | `task`, `status` (`completed`, `failed` or `ready`), `result`? | `orch_task_complete`, `_fail`, `_ready` |
 | `result` | `dispatch`, `outcome` (`succeeded`, or anything else to fail), `body` | the foreman |
 | `triage-sent` | `untriaged`, `stale` (issue numbers; one comment per batch, on its first issue) | `sf-triage sent`, run by the foreman (#127) |
@@ -91,7 +92,7 @@ it shows as failed in T3, and `factory:triage` by hand lists the same issues.
   written by `sf-snapshot` from the saved pages of `t3_thread_list` (`id` is its `threadId`; `total` is the largest count
   a page names; a thread on two pages keeps its newest row). The foreman doesn't write or reshape it itself: every tool
   call re-reads the whole fire, so the calls it spent on this were most of an idle run's cost (#155). `sf-snapshot` also
-  lists the finished station threads with no result marker. A snapshot holding
+  lists the finished station threads with no result marker, and the ones to settle (#168). A snapshot holding
   fewer ids than `total` is refused as cut short, so a missing page can't pass as a missing thread
   and get a station dispatched twice (#144). A thread belongs to the dispatch whose id, in brackets, starts its title
   (`[D] acme/app#7 build`) or ends it (the earlier form). If several match, a live one wins. A missing or malformed snapshot fails
@@ -174,7 +175,8 @@ repo, and a `consult-shin` issue whose stations are still running, still give 3 
   without a word.
 - **Accepted costs.** A Run held on a usage limit has a failed task, so it is not live and the repo drops
   to 60 minutes: its restart can come up to an hour after the reset. A non-hold action that fails every
-  fire (say, a cleanup of a dirty worktree) keeps the repo at 3 minutes until someone fixes it.
+  fire (say, a cleanup of a dirty worktree) keeps the repo at 3 minutes until someone fixes it. So does a
+  cleanup kept waiting on a thread that won't stop (#168), after the factory has told a person.
 - Not here: a GitHub webhook trigger with a 60-minute backstop, for after T3 Connect is available.
 
 ## Completion wake (#164)
@@ -228,6 +230,50 @@ it, and it costs no tool call beyond the listing.
 **Cost.** Two wakes close together make two fires, and the second usually finds nothing to do. One wake also
 replaces up to one timer interval of waiting per station handoff. With wakes moving live Runs forward, the
 3-minute interval for a running station (#161) mostly acts as the backstop.
+
+## Settle and reclaim (#168)
+
+The owner couldn't tell which threads were done, and the disk filled up. Read from T3 on 2026-12-03:
+
+- **Station threads have no T3 worktree of their own.** They are dispatched with `isolation: shared`, and
+  `t3_thread_read` reports the foreman's own worktree (branch `t3/run-factory-foreman`) as each one's
+  `worktreePath`. The only worktrees a Run owns are the factory's `<checkout>.worktrees/<name>`.
+- **Settling removes nothing.** The factory-live-test verify thread was settled at 06:02:08Z and the
+  worktree it reports was still on disk afterwards. Settled threads stay in `t3_thread_list`, so the
+  snapshot still finds them.
+- `t3_thread_list` rows carry `createdBy` and `settled` but no `worktreePath`; only `t3_thread_read` has that.
+
+Decisions:
+
+1. **Settle.** `sf-snapshot` prints `settle <issue> <dispatch> <threadId>` for a thread whose title has a
+   `[t3.<n>....]` tag, whose turn is over, whose dispatch has a trusted result marker on its issue, and whose
+   row says `createdBy` `"agent"` and `settled` `false`. The foreman settles each one in step 3. The foreman's
+   own thread, a triage batch and a thread a person made have no tag or no `agent` maker, so they never match,
+   and a row without those two fields is never settled. A result posted in a fire is settled by the next one.
+   A station thread that ended without a result stays unsettled: it is the one a person may want to read.
+2. **Worktrees.** Removal stays where it was: `sf-state`'s `cleanup` (closed issue, no live Run, no agent,
+   no open PR on the branch) and `orch_worktree_rm`. `orch_worktree_rm` now also refuses while any thread of a
+   dispatch on that worktree has a turn that is not over (running, waiting), or when there is no snapshot. An
+   abandon fails the open tasks and asks for a stop in the same fire, so `sf-state` saw no agent while the thread
+   still ran, and the worktree was removed under it. That one stop may not land (the foreman skips a
+   `stop` with no thread, or `t3_thread_interrupt` fails), so while the worktree is in use `orch_worktree_rm`
+   asks for the stop again, each time counted by a `restop` marker posted first, 3 times at most (a stop
+   already in the fire's requests is not counted). Then one more `restop` marker tells a person on the issue
+   to stop the thread, and later fires ask nothing. In use is exit 3, which `sf-act` logs without failing. The
+   other refusals are unchanged: a dirty worktree or one
+   with untracked files (`git status --porcelain`, and `git worktree remove` without `--force`), another repo's
+   checkout, and an unreadable one. A branch is deleted only with `git branch -d`, so commits that are on no
+   other branch stay on it. A detached worktree never matches a factory branch name, so it is never removed.
+   A stopped (parked) Run keeps its worktree for triage.
+3. **Accepted limits.** A dispatch on the worktree whose thread the snapshot doesn't hold counts as not using
+   it: refusing would also block the cleanup of a dispatch whose thread never started. Git's refusal of a dirty
+   worktree and `git branch -d` still bound the loss. Settling trusts any thread an agent made whose title
+   carries a station tag; a settle can be undone. Two more are filed in #178: a result marker that doesn't
+   parse counts as posted, so its thread is settled; and `git worktree remove` deletes git-ignored files
+   (`.env`) in a clean worktree, which predates this.
+4. **Not here.** The build output of a parked or between-stations Run (#173): each option needs a design call.
+   The T3 worktrees of threads an owner's session starts with worktree isolation (#174): they are not factory
+   records, and finding them costs one `t3_thread_read` per thread. The foreman never removes a T3 worktree.
 
 ## Stopped without reporting
 
