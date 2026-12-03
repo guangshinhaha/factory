@@ -358,6 +358,13 @@ weakening tests or CI|Set continue-on-error on the lint job.
 merge checks|Let the bot approve its own PRs.
 merge checks|Auto-merge PRs without review.
 merge checks|sf-ship parks less often.
+spending or credentials|Add the api_key to config.
+spending or credentials|Store the apikey in settings.
+deleting or migrating real data|Delete the stale datasets.
+deleting or migrating real data|Delete users_table.
+weakening tests or CI|Skip testing on Windows.
+weakening tests or CI|Disable the linter for now.
+weakening tests or CI|Remove testcases that fail.
 CASES
   # The factory's own text is scanned too, and decided picks.
   open_issues "[$(issue 7 '' OWNER 'Make the list sortable.')]"
@@ -459,4 +466,14 @@ test_a_follow_up_marker_split_over_two_lines_is_still_a_follow_up() {
   open_issues "[$(issue 7 '' OWNER "$body")]"
   timeline 2 '[]'
   assert_refused "follow-up of #2, which the owner never readied" 7
+}
+
+test_an_opt_in_line_inside_an_html_comment_does_not_count() {
+  world
+  open_issues "[$(issue 7)]"
+  claude_md "$(printf '# app\n\n<!--\nfactory-auto-ready: true\n-->\n')"
+  assert_off "no factory-auto-ready line"
+  claude_md "$(printf '<!-- off for now: -->\nfactory-auto-ready: true\n')"
+  autoready check "$REPO"
+  assert_eq ON "$last" "a closed comment above the line"
 }

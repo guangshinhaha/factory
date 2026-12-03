@@ -205,6 +205,9 @@ settings_at() {
   [ -n "$listed" ] || return 0
   body=$(git show "$1:CLAUDE.md") || return 1
   printf '%s\n' "$body" | tr -d '\r' | grep -Ei '^[[:space:]]*(shinstack-mode|factory-merge-target|factory[-_ ]?auto[-_ ]?ready)' || :
+  # The opt-in lines as sf-autoready counts them: a PR that only moves a fence or comment marker
+  # changes which lines count, so it changes this too.
+  printf '%s\n' "$body" | auto_ready_settings | sed 's/^/counted: /'
 }
 
 # gate_hits <changed> <gates>: the paths in <changed> (`git diff --name-status`) that a gate in
@@ -315,10 +318,12 @@ auto_ready_hold() {
   listed=$(git ls-tree "origin/$base" -- .github/gantry-risky-paths) || retry ".github/gantry-risky-paths on $base not read"
   [ -n "$listed" ] || return 0
   git cat-file blob "$(printf '%s\n' "$listed" | awk '{ print $3 }')" > "$tmp/risky.raw" || retry ".github/gantry-risky-paths on $base not read"
-  # One glob per line, `#` comments, read as gantry reads them: a leading `/` is dropped, and a glob
-  # with no `/` matches at any depth. `**` spans directories, as a case pattern's `*` already does.
+  # One glob per line, `#` comments, read as gantry reads them: a leading `/` is dropped, a glob
+  # with no `/` matches at any depth, a middle `/**/` may span no folder (`*/` here, which is
+  # broader), and `[` is literal (Next.js `[id]` folders). `**` spans directories, as a case
+  # pattern's `*` already does.
   tr -d '\r' < "$tmp/risky.raw" | sed -e 's/[[:space:]]#.*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^#/d' \
-    -e 's|^/*||' -e '/^$/d' -e '/\//!s|^|**/|' -e 's/^/any /' > "$tmp/risky"
+    -e 's|^/*||' -e '/^$/d' -e '/\//!s|^|**/|' -e 's|/\*\*/|*/|g' -e 's/\[/[[]/g' -e 's/^/any /' > "$tmp/risky"
   gate_hits "$tmp/changed" "$tmp/risky" > "$tmp/risky.hits" \
     || { hold="#$issue was auto-readied and .github/gantry-risky-paths on $base can't be read as globs (#159)" && return 0; }
   [ -s "$tmp/risky.hits" ] || return 0

@@ -1266,3 +1266,72 @@ test_a_capitalised_risk_label_counts() {
   pr_labels ''
   assert_held "auto-readied and is risk moderate"
 }
+
+# opt_in_change <base CLAUDE.md> <PR CLAUDE.md>: printf formats; the PR changes only this.
+opt_in_change() {
+  world auto
+  base_settings "$1"
+  commit CLAUDE.md "$(printf '%b' "$2")"
+  in_pr
+}
+
+test_a_pr_removing_the_fences_around_the_opt_in_line_waits_for_the_owner() {
+  # shellcheck disable=SC2016 # the backticks are a Markdown code fence
+  opt_in_change 'shinstack-mode: auto\nfactory-merge-target: dev\n```\nfactory-auto-ready: true\n```\n' \
+    'shinstack-mode: auto\nfactory-merge-target: dev\nfactory-auto-ready: true\n'
+  assert_held "the PR changes the merge settings in CLAUDE.md"
+}
+
+test_a_pr_closing_a_stray_fence_above_the_opt_in_line_waits_for_the_owner() {
+  # shellcheck disable=SC2016 # the backticks are a Markdown code fence
+  opt_in_change 'shinstack-mode: auto\nfactory-merge-target: dev\n```\nexample\nfactory-auto-ready: true\n' \
+    'shinstack-mode: auto\nfactory-merge-target: dev\n```\nexample\n```\nfactory-auto-ready: true\n'
+  assert_held "the PR changes the merge settings in CLAUDE.md"
+}
+
+test_a_pr_uncommenting_the_opt_in_line_waits_for_the_owner() {
+  opt_in_change 'shinstack-mode: auto\nfactory-merge-target: dev\n<!--\nfactory-auto-ready: true\n-->\n' \
+    'shinstack-mode: auto\nfactory-merge-target: dev\n\nfactory-auto-ready: true\n\n'
+  assert_held "the PR changes the merge settings in CLAUDE.md"
+}
+
+test_a_middle_double_star_risky_glob_spans_no_folder() {
+  world auto
+  issue_labels ready,auto-readied,risk:low
+  timeline "[$READIED,$AUTO_LABELED,$(intake_result low)]"
+  pr_labels ''
+  on_main .github/gantry-risky-paths "$(printf 'src/**/auth.ts\n**/auth/**/token.ts\n')"
+  pr_commit src/auth.ts x
+  assert_held "auto-readied and the PR changes risky paths: src/auth.ts"
+}
+
+test_a_root_auth_folder_matches_a_double_star_glob_on_both_sides() {
+  world auto
+  issue_labels ready,auto-readied,risk:low
+  timeline "[$READIED,$AUTO_LABELED,$(intake_result low)]"
+  pr_labels ''
+  on_main .github/gantry-risky-paths "$(printf '**/auth/**/token.ts\n')"
+  pr_commit auth/token.ts x
+  assert_held "auto-readied and the PR changes risky paths: auth/token.ts"
+}
+
+test_brackets_in_a_risky_glob_are_literal() {
+  world auto
+  issue_labels ready,auto-readied,risk:low
+  timeline "[$READIED,$AUTO_LABELED,$(intake_result low)]"
+  pr_labels ''
+  on_main .github/gantry-risky-paths "$(printf 'app/[id]/page.tsx\nsrc/app/[...slug]/**\n')"
+  pr_commit 'app/[id]/page.tsx' x
+  pr_commit 'src/app/[...slug]/route.ts' x
+  assert_held "auto-readied and the PR changes risky paths: app/?id?/page.tsx, src/app/?...slug?/route.ts"
+}
+
+test_a_bracket_glob_does_not_match_a_single_letter_folder() {
+  world auto
+  issue_labels ready,auto-readied,risk:low
+  timeline "[$READIED,$AUTO_LABELED,$(intake_result low)]"
+  pr_labels ''
+  on_main .github/gantry-risky-paths "$(printf 'app/[id]/page.tsx\n')"
+  pr_commit app/i/page.tsx x
+  assert_merges
+}

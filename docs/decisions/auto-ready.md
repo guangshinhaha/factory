@@ -1,8 +1,13 @@
 # Auto-ready (#159)
 
 In a private repo whose CLAUDE.md on the default branch has exactly one `factory-auto-ready: true`
-line (outside code fences), the factory may label an issue `ready` without the owner. `bin/sf-autoready` holds every rule;
-the triage batch only proposes rows to it. `sf-ship` parks the risky merges.
+line, the factory may label an issue `ready` without the owner. `bin/sf-autoready` holds every
+rule; the triage batch only proposes rows to it. `sf-ship` parks the risky merges.
+
+- **Which lines count:** `auto_ready_settings` in `lib/factory.sh` alone decides. Lines inside
+  code fences or `<!-- -->` comments (one line or several) don't count. `sf-autoready` reads the
+  setting through it. `sf-ship` holds a PR that changes its output, so a PR can't opt the repo in
+  by moving a fence or a comment marker.
 
 - **Why a gate script:** triage is a model reading prose. A refusal that must hold (an outside
   author, a cap, the kill switch) needs a test, so it lives in a script.
@@ -34,6 +39,7 @@ the triage batch only proposes rows to it. `sf-ship` parks the risky merges.
 - **What parks:** an issue that was ever auto-readied merges on its own only when at least one
   source says risk none or low and none says more. The sources are its `risk:` labels now or ever,
   the PR's `risk:` labels and every intake tier. No changed path may match the base's
-  `.github/gantry-risky-paths`, read as gantry reads it (a leading `/` dropped, and a glob with no
-  `/` matching at any depth). A PR that changes the `factory-auto-ready` line in CLAUDE.md waits
+  `.github/gantry-risky-paths`, read as gantry reads it: a leading `/` is dropped, a glob with no
+  `/` matches at any depth, a middle `/**/` may span no folder, and `[` and `]` are literal.
+  sf-ship's match is broader in places (its `*` crosses `/`), which only parks more. A PR that changes the `factory-auto-ready` line in CLAUDE.md waits
   for the owner, as one that changes `shinstack-mode` or `factory-merge-target` does. Otherwise the owner gets the usual pinned merge command.
