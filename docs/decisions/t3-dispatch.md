@@ -203,10 +203,27 @@ Not yet seen: a timer fire that comes while a wake runs. Going by the thread mod
 notification did. If T3 ever ran it alongside, two fires could request the same station: #124 already asks
 for this check on a live run.
 
-**Heartbeat in a wake.** A wake keeps the session of the fire before it, and its message carries no task id
-or interval. So `sf-heartbeat` gets the scheduled task's current prompt: the `prompt` of the last `schedule`
-request carried out in the conversation, otherwise its first message. A conversation with neither
-gives `not adapted`, and the schedule stays as it is.
+**Which wakes fire: `sf-wake`.** A wake makes one `list_scheduled_tasks` call, alongside its thread list
+(a wake is not a scheduled run, so T3's "don't look up your own task" note doesn't apply). `sf-wake` reads
+that result and the page's `currentThreadId`, with no call of its own. It fires only for the task titled
+`factory-<owner>/<repo>` that is enabled and whose `boundThreadId` is this thread. Otherwise it skips, and
+the timer stays the backstop. Three reasons:
+
+- **The off switch.** To stop a repo's factory, disable its scheduled task in T3 (or delete it). The timer
+  stops, and every wake skips, so a station finishing doesn't dispatch the next one or merge. Stations
+  already running finish; their results are posted by the first fire after the task is enabled again.
+  Without this check, a Run would keep moving station to station on wakes alone.
+- **Only the bound thread is serialized.** A foreman run by hand in another thread gets wakes from its own
+  stations. Those runs aren't ordered against the bound thread's fires, so a fire there could read a
+  `dispatch` marker before the other thread's `delegate_task` made the thread, and request it again.
+  `sf-wake` skips them.
+- **The heartbeat reads the task's prompt as it stands.** A wake's message has no task id or interval, and a
+  prompt remembered from earlier in the session could be stale (say, the owner edited it). `sf-wake` writes
+  the live prompt to a file and `sf-heartbeat` reads it from there, so nothing is pasted. A prompt without the
+  `scheduled task <id>, every <ms> ms` line (every task made before #161) gives `not adapted`, as for a timer fire.
+
+It is a gate script, not skill text, because the decision is a match over a JSON listing: the fakes can test
+it, and it costs no tool call beyond the listing.
 
 **Cost.** Two wakes close together make two fires, and the second usually finds nothing to do. One wake also
 replaces up to one timer interval of waiting per station handoff. With wakes moving live Runs forward, the
