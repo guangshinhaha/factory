@@ -167,3 +167,14 @@ test_the_t3_seam_writes_one_schedule_request() {
 
 scheduled task $ID, every 3600000 ms" "$(jq -r .schedule.prompt "$FACTORY_T3_REQUESTS" | tr -d '\r')" "prompt"
 }
+
+# A wake (#164) passes the prompt of the schedule request a fire already carried out: no second call.
+test_a_wake_given_the_last_schedule_requests_prompt_makes_no_call() {
+  world
+  summary 1 0 0
+  beat 3600000 > /dev/null || fail "first fire: exit $?"
+  fake_stdin > "$TEST_TMP/carried"
+  out=$(sh "$TEST_TMP/plugin/bin/sf-heartbeat" < "$TEST_TMP/carried" | tr -d '\r') || fail "exit $?"
+  assert_eq "heartbeat: every 180000 ms, unchanged (1 live Run(s))" "$out" "stdout"
+  assert_eq 1 "$(count_calls "orch schedule-set")" "schedule requests"
+}

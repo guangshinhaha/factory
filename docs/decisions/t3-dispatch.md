@@ -177,6 +177,41 @@ repo, and a `consult-shin` issue whose stations are still running, still give 3 
   fire (say, a cleanup of a dirty worktree) keeps the repo at 3 minutes until someone fixes it.
 - Not here: a GitHub webhook trigger with a 60-minute backstop, for after T3 Connect is available.
 
+## Completion wake (#164)
+
+When a delegated station finishes, T3 posts a `notification` item (`Delegated task "[<dispatch>] ..." finished`)
+to the thread that dispatched it, and that starts a new run there. Before #164 the run only reported the result,
+so each station handoff waited for the timer. Now a wake runs a full fire (`skills/foreman/SKILL.md`, "Wakes"),
+and the timer is the backstop for a station that dies without a notification.
+
+**Why a wake can't start a station twice.** Read from T3 on 2026-12-03, without changing anything:
+
+- The scheduled task has a `boundThreadId`, and every timer fire on desktop-ai-companion and govapps was a
+  run in that one thread (`freshSession: true` gives each timer fire a new model session, not a new thread).
+  The wakes for #134, #144, #163 and #164 were runs 7, 8, 10 and 11 in the same thread.
+- A thread has one `activeRunId`, and its runs are numbered in order. On another thread, a `notification`
+  that came during run 26 (requested 03:11:32.767) was queued as run 27 and started at 03:11:34.654, after
+  run 26 ended at 03:11:34.209. A user message sent during a run went into that run. No two of 45 runs on
+  three threads overlapped.
+
+So fires in one repo run one after another, whether a timer or a wake started them. A later fire sees what an
+earlier one did: the `dispatch` marker on GitHub, and the station's thread in the list. The 03:04 fire's two
+intake threads were made at 03:06:30 and 03:06:35, before that fire ended at 03:06:41. The repeat cap (#151) still bounds a thread the list doesn't show yet. This is the same
+ordering timer fires and `run_scheduled_task_now` already relied on.
+
+Not yet seen: a timer fire that comes while a wake runs. Going by the thread model it queues like the
+notification did. If T3 ever ran it alongside, two fires could request the same station: #124 already asks
+for this check on a live run.
+
+**Heartbeat in a wake.** A wake keeps the session of the fire before it, and its message carries no task id
+or interval. So `sf-heartbeat` gets the scheduled task's current prompt: the `prompt` of the last `schedule`
+request carried out in the conversation, otherwise its first message. A conversation with neither
+gives `not adapted`, and the schedule stays as it is.
+
+**Cost.** Two wakes close together make two fires, and the second usually finds nothing to do. One wake also
+replaces up to one timer interval of waiting per station handoff. With wakes moving live Runs forward, the
+3-minute interval for a running station (#161) mostly acts as the backstop.
+
 ## Stopped without reporting
 
 The thread list can't say "stopped without reporting" by itself. All it shows is a thread whose

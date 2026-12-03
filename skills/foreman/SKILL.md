@@ -1,15 +1,22 @@
 ---
 name: foreman
-description: "Factory foreman on T3 Code: one stateless fire of the repo's scheduled task. Posts the result of every finished station thread, runs sf-act, then carries out its dispatch, stop, send, cleanup and schedule requests with T3's tools, sends the owner a triage batch when the queue is empty, and sets its own interval from what is in flight. Use only when a T3 scheduled task or Shin says to run the factory foreman for a repo. Never a station."
+description: "Factory foreman on T3 Code: one stateless fire of the repo's scheduled task. Posts the result of every finished station thread, runs sf-act, then carries out its dispatch, stop, send, cleanup and schedule requests with T3's tools, sends the owner a triage batch when the queue is empty, and sets its own interval from what is in flight. Use only when a T3 scheduled task or Shin says to run the factory foreman for a repo, or when a station it dispatched finishes and wakes its thread. Never a station."
 ---
 
 # Foreman
 
-Runs as: the T3 scheduled task `factory-<owner>/<repo>` (on a timer), in the repo's main checkout. Argument: `<owner>/<repo>`. Not a station: a brief with a `factory-role:` line never runs the foreman; decline it.
+Runs as: the T3 scheduled task `factory-<owner>/<repo>` (on a timer), in the repo's main checkout, and again in the same thread when a station it dispatched finishes (a wake, below). Argument: `<owner>/<repo>`. Not a station: a brief with a `factory-role:` line never runs the foreman; decline it.
 
 A shell script can't call T3's tools, so `sf-act` decides and writes requests, and you carry them out. Each fire is stateless and converges: read, act, exit. Never keep notes between fires. Format of everything below: `docs/decisions/t3-dispatch.md`.
 
 Each tool call re-reads this whole conversation, so use as few as you can: join shell commands, and send calls that don't depend on each other in one turn. Shell state doesn't carry between commands.
+
+## Wakes
+
+When a station this thread dispatched finishes, T3 posts `Delegated task "[<dispatch>] ..." finished` (or failed) here as a new run (#164). That wake is a fire: run steps 1 to 8 in full, for the repo the conversation's foreman prompt names. Don't stop at reporting the result or leave it for the next timer. Never post or dispatch from the notification itself: the snapshot and `sf-act` decide, so a wake whose result an earlier fire already posted does only what is left.
+
+- Fires never overlap. T3 runs one run at a time in a thread, and a wake that comes while a run is going waits for it to end. The timer fires in this same thread. Each fire reads GitHub and the thread list again, and a station already started has a `dispatch` marker and a thread tagged `[<dispatch>]`, so `sf-act` doesn't request it again. A wake that shows up in the middle of a fire: finish that fire, then run the steps once more.
+- The prompt for `sf-heartbeat` (step 4) is the scheduled task's prompt as it stands now, never the notification: the `prompt` of the last `schedule` request carried out in this conversation, otherwise the conversation's first message. It is the only thing a wake takes from earlier in the conversation. If neither is a foreman prompt, `sf-heartbeat` says `not adapted` and the schedule stays as it is.
 
 ## Steps
 
@@ -42,7 +49,7 @@ Each tool call re-reads this whole conversation, so use as few as you can: join 
    ```sh
    export FACTORY_T3_THREADS=$T/threads.json FACTORY_T3_REQUESTS=$T/requests.jsonl FACTORY_STATE_SUMMARY=$T/summary.json
    sf-act --repo <repo>; sf-heartbeat <<'PROMPT'
-   <this fire's prompt, the first message of this conversation, unchanged>
+   <the scheduled task's prompt, unchanged: the first message of this conversation, or in a wake the one Wakes names>
    PROMPT
    cat "$FACTORY_T3_REQUESTS" 2> /dev/null
    ```
