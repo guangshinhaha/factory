@@ -40,6 +40,8 @@
 #                                   branch for the issue. Output unused.
 #   orch_worktree_rm <worktree>     remove it, and its branch when merged. Output unused. Exit 3: kept,
 #                                   because a worker still uses it (not a failure; try again next fire).
+#   orch_worktree_idle <worktree>   exit 0 when no worker uses it or may soon (an open dispatch). Exit 3: in
+#                                   use, named on stderr. Any other non-zero: unknown. Output unused.
 # Schedule (the foreman's own scheduled task, #161):
 #   orch_schedule_set <task> <everyMs> <was>   set scheduled task <task> to fire every <everyMs> ms, with the
 #                                   new prompt on stdin; <was> is the interval it has now, kept if the

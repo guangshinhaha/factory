@@ -503,6 +503,26 @@ WR_EOF
   t3_ok
 }
 
+# orch_worktree_idle <worktree>: exit 0 when no dispatch on that worktree may be working there (#173).
+# A dispatch is working when its thread's turn is not over, or when it is still its task's open
+# dispatch: that covers a thread not started yet, one the snapshot lacks, and one that ended without
+# a result and may be nudged. Exit 3 in use, naming the dispatch on stderr. Exit 1 with no thread
+# snapshot: the threads are then unknown.
+orch_worktree_idle() {
+  t3_records || return 1
+  _wi=$(t3_jq -r --arg w "$1" "$T3_DEFS"'fold | . as $s
+    | if $snap != "yes" then error("orch-t3:no thread snapshot, so the threads that use it are unknown") else . end
+    | [.disp | to_entries[] | select(.value.worktree == $w) | .key as $d | thread($d) as $th
+       | if $th != null and (TERMINAL | index($th.status)) == null then "thread \($th.id) of \($d) (\($th.status))"
+         elif $s.tasks[.value.task] | .dispatch == $d and .status == "dispatched" then "dispatch \($d), still open"
+         else empty end] | first // ""') \
+    || { echo "orch-t3: use of worktree $1 not read: $(t3_why)" >&2; return 1; }
+  _wi=${_wi%"$t3_cr"}
+  [ -n "$_wi" ] || return 0
+  echo "orch-t3: worktree $1 in use by $_wi" >&2
+  return 3
+}
+
 # ---- Schedule -------------------------------------------------------------------------------------
 
 # orch_schedule_set <task> <everyMs> <was>: a schedule request, the new prompt on stdin. The foreman
