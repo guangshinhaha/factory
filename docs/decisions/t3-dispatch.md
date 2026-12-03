@@ -282,7 +282,7 @@ On 2026-12-03 three desktop-ai-companion factory worktrees held 9.8 GB of git-ig
 SQLITE_FULL. A worktree lives as long as its Run, and a parked Run keeps it for triage, so removing
 worktrees sooner doesn't fix this. Removing the build output inside them does.
 
-- **The repo declares its build folders**: `factory-build-dirs: <path>...` in CLAUDE.md, read from origin's
+- **The repo declares its build folders**: `factory-build-dirs: <path>[,<path>...]` in CLAUDE.md, read from origin's
   default branch (as `factory-model` is). A PR that widens the list doesn't take effect from its own branch.
   `git clean -X` was rejected because it would delete `.env` and other ignored local files. A shared
   `CARGO_TARGET_DIR` was rejected because it needs env that `delegate_task` can't pass. A built-in
@@ -290,10 +290,15 @@ worktrees sooner doesn't fix this. Removing the build output inside them does.
 - **`sf-reclaim`, a gate script the foreman runs on every fire after `sf-act`.** It is not part of `sf-act`
   because the foreman skips `sf-act` when every action is a hold, and parked Runs are the ones that keep
   their build output longest. A folder is removed only from a factory worktree (listed by git, directly in
-  `<checkout>.worktrees/`, on a factory branch, never the main checkout), only when `orch_worktree_idle`
-  says no worker uses it or may soon, only when the path has no `.`, `..`, `.git` or symlinked part and
-  resolves inside the worktree, and only when git ignores it and tracks nothing in it. With no thread
-  snapshot nothing is removed.
+  `<checkout>.worktrees/`, on a factory branch, sharing this repo's git dir, never the main checkout), only
+  when `orch_worktree_idle` says no worker uses it or may soon, only when the path has no `.`, `..`, `.git`
+  or symlinked part, each part has exactly the declared name on disk, and it resolves inside the worktree,
+  and only when git ignores it and tracks nothing in it (matched case-insensitively). With no thread
+  snapshot nothing is removed. Everything inside a declared folder goes, `.env` included.
+- **Case (review of #180).** On a case-insensitive disk with `core.ignorecase`, `check-ignore build/`
+  matches a tracked `Build/`, and a case-sensitive `ls-files build` misses its files, so a declared `build`
+  deleted tracked files and uncommitted edits. The shell's `pwd -P` keeps the case it was given, so the
+  fix compares each path part with the names a wildcard reads from its parent, and `ls-files` uses `:(icase)`.
 - **Idle is stricter than `orch_worktree_rm`'s check.** A dispatch that is still its task's open dispatch
   counts as in use even with no thread in the snapshot. That covers a station requested in this fire, a
   thread the snapshot lacks, and one that ended without a result and may be nudged. Waiting costs a fire.

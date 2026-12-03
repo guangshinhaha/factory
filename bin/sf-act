@@ -985,8 +985,6 @@ act_abandon() {
   log "#$issue: Run $run abandoned: $2"
 }
 
-# common_dir <path>: the real path of the git dir the checkout at <path> shares (empty if unreadable).
-common_dir() { (cd "$1" && cd "$(git rev-parse --git-common-dir)" && pwd -P) 2> /dev/null; }
 # act_cleanup <worktree path>: the issue is closed and its Run over: remove the worktree, and its
 # branch when merged. Never a worktree with uncommitted changes: report its path and leave it. A path
 # that is already gone from disk is still handed to the adapter, so a crash after git's removal converges.

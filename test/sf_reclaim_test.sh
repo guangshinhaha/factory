@@ -49,10 +49,12 @@ reclaim_world() {
   result_marker "$d" "$BUILT"
 }
 
-# reclaim_run: one sf-reclaim run from the main checkout; stdout, stderr and exit status in out, err, rc.
+# reclaim_run [VAR=value...]: one sf-reclaim run from the main checkout, with those variables exported;
+# stdout, stderr and exit status in out, err, rc.
 reclaim_run() {
   rc=0
   (
+    for v in "$@"; do export "${v?}"; done
     unset FACTORY_T3_CACHE
     cd "$TEST_TMP/app" && sh "$FACTORY_ROOT/bin/sf-reclaim" --repo "$REPO"
   ) > "$TEST_TMP/out" 2> "$TEST_TMP/err" || rc=$?
@@ -157,9 +159,10 @@ test_a_symbolic_link_is_never_followed() {
 
 test_a_path_that_could_escape_the_worktree_refuses_the_whole_line() {
   reclaim_world
-  for bad in /tmp '../app/shell/target' 'shell/../../app/shell/target' '.git' 'shell/./target' 'shell//target' '-rf' 'shell/target/' 'a;b' 'x~y'; do
-    declare_dirs "factory-build-dirs: shell/target $bad"
-    reclaim_run
+  for bad in /tmp '../app/shell/target' 'shell/../../app/shell/target' '.git' 'shell/./target' 'shell//target' '-rf' 'shell/target/' 'a;b' 'x~y' 'shell/tårget' 'a,' ',a' 'a,,b'; do
+    declare_dirs "factory-build-dirs: shell/target,$bad"
+    # A UTF-8 locale, where a shell's [!A-Za-z] can let a non-ASCII letter through.
+    reclaim_run LC_ALL=en_US.UTF-8
     assert_eq 1 "$rc" "exit status for [$bad]"
     kept
     assert_eq "" "$out" "stdout for [$bad]"
@@ -242,4 +245,78 @@ test_low_disk_is_reported_and_plenty_is_not() {
   free_mb 2048
   reclaim_run
   assert_eq "" "$out" "stdout with 2048 MB free"
+}
+
+test_a_declared_path_in_another_case_never_removes_tracked_files() {
+  reclaim_world
+  # macOS and Windows repos ignore case: `build/` then matches Build/, which holds a tracked file with an edit.
+  echo 'build/' >> "$wt/.gitignore"
+  mkdir -p "$wt/Build"
+  echo v1 > "$wt/Build/tool.sh"
+  git -C "$wt" add -f .gitignore Build/tool.sh && git -C "$wt" commit -qm "a tracked Build folder"
+  echo edit >> "$wt/Build/tool.sh"
+  declare_dirs 'factory-build-dirs: build'
+  reclaim_run
+  [ -f "$wt/Build/tool.sh" ] || fail "a tracked file in Build/ was removed: $out $err"
+  assert_eq "v1
+edit" "$(cat "$wt/Build/tool.sh")" "the uncommitted edit"
+  assert_eq "" "$out" "stdout"
+}
+
+test_a_blank_inside_the_list_refuses_the_line_and_commas_separate_paths() {
+  reclaim_world
+  declare_dirs 'factory-build-dirs: shell/my target'
+  reclaim_run
+  assert_eq 1 "$rc" "exit status (blank)"
+  assert_contains "$err" "separate paths with commas" "stderr"
+  kept
+  # A hidden folder too: the name check must read dot names.
+  mkdir -p "$wt/web/.cache" && echo obj > "$wt/web/.cache/w.o" && echo '.cache/' >> "$wt/.gitignore"
+  declare_dirs 'factory-build-dirs:  shell/target,web/.cache  '
+  reclaim_run
+  assert_eq 0 "$rc" "exit status (two paths) ($err)"
+  assert_eq "reclaimed $wt/shell/target
+reclaimed $wt/web/.cache" "$out" "stdout"
+}
+
+test_a_listed_worktree_path_that_now_holds_another_repo_is_skipped() {
+  reclaim_world
+  rm -rf "$wt"
+  mkdir -p "$wt/shell/target"
+  git -C "$wt" init -q
+  printf 'target/\n' > "$wt/.gitignore"
+  echo obj > "$wt/shell/target/other.o"
+  reclaim_run
+  assert_eq 0 "$rc" "exit status ($err)"
+  [ -f "$wt/shell/target/other.o" ] || fail "another repo's build output was removed"
+  assert_eq "" "$out" "stdout"
+}
+
+test_a_declared_path_is_removed_only_in_its_own_case() {
+  reclaim_world
+  echo 'build/' >> "$wt/.gitignore"
+  mkdir -p "$wt/Build"
+  echo obj > "$wt/Build/out.o"
+  declare_dirs 'factory-build-dirs: build'
+  reclaim_run
+  assert_eq 0 "$rc" "exit status ($err)"
+  [ -f "$wt/Build/out.o" ] || fail "Build/ was removed for a declared build"
+  assert_eq "" "$out" "stdout"
+  # Only a case-insensitive disk finds `build` at all.
+  if [ -e "$wt/build" ]; then assert_contains "$err" "on disk its name differs" "stderr"; fi
+}
+
+test_files_tracked_under_another_case_keep_the_folder() {
+  reclaim_world
+  echo 'build/' >> "$wt/.gitignore"
+  mkdir -p "$wt/Build"
+  echo v1 > "$wt/Build/tool.sh"
+  git -C "$wt" add -f .gitignore Build/tool.sh && git -C "$wt" commit -qm "a tracked Build folder"
+  # Renamed on disk only: the index still says Build/tool.sh.
+  mv "$wt/Build" "$wt/build.tmp" && mv "$wt/build.tmp" "$wt/build"
+  declare_dirs 'factory-build-dirs: build'
+  reclaim_run
+  assert_eq 0 "$rc" "exit status ($err)"
+  [ -f "$wt/build/tool.sh" ] || fail "a folder holding a tracked file (another case) was removed"
+  assert_eq "" "$out" "stdout"
 }

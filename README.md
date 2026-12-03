@@ -30,10 +30,13 @@ Set in the target repo's CLAUDE.md, on its default branch. `sf-init` adds `facto
   `claude/opus`, verify `claude/opus`, debrief `claude/haiku`. A malformed or repeated line,
   or an unknown station or agent, stops the issue naming the line.
 
-- `factory-build-dirs: <path> [<path>...]`: build folders (relative to the repo root, e.g.
-  `shell/src-tauri/target`) that each fire removes from factory worktrees no station uses, when git
-  ignores them (`sf-reclaim`, #173). Read from the default branch only, so a PR can't widen it before it
-  merges. A path that is absolute, has a `.`, `..`, `.git` or dash-led part, or holds anything but
-  letters, digits and `._-/`, or a malformed or repeated line, makes the fire remove nothing. Not added by `sf-init`.
+- `factory-build-dirs: <path>[,<path>...]`: build folders (relative to the repo root, separated by commas
+  with no blanks, e.g. `shell/src-tauri/target,web/node_modules`) that each fire removes from factory
+  worktrees no station uses, when git ignores them and tracks nothing in them (`sf-reclaim`, #173).
+  Everything inside a declared folder is deleted, `.env` included; ignored files outside the declared
+  folders are never touched. Read from the default branch only, so a PR can't widen it before it merges.
+  A path that is absolute, has a `.`, `..`, `.git` or dash-led part, holds anything but ASCII letters,
+  digits and `._-/`, or differs in case from the folder on disk is refused. A blank inside the list, an
+  empty path, or a malformed or repeated line makes the fire remove nothing. Not added by `sf-init`.
 
 In the environment: `FACTORY_MAX_RUNS` also caps the repo's live Runs (default 4); the lower of the two caps wins.
