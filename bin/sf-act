@@ -1000,7 +1000,11 @@ act_cleanup() {
     dirty=$(git -C "$w" status --porcelain 2> "$tmp/err") || { log "#$issue: worktree $w not checked for changes: $(first "$tmp/err")"; return 1; }
     [ -z "$dirty" ] || { log "#$issue: worktree $w has uncommitted changes; not removed"; return 1; }
   fi
-  orch_worktree_rm "$w" > /dev/null 2> "$tmp/err" || { log "#$issue: worktree $w not removed: $(first "$tmp/err")"; return 1; }
+  wr=0
+  orch_worktree_rm "$w" > /dev/null 2> "$tmp/err" || wr=$?
+  # 3: a worker still uses it; the adapter asked to stop it, or told a person. Not a failure: next fire.
+  if [ "$wr" -eq 3 ]; then log "#$issue: $(first "$tmp/err")"; return 0; fi
+  [ "$wr" -eq 0 ] || { log "#$issue: worktree $w not removed: $(first "$tmp/err")"; return 1; }
   log "#$issue: removed worktree $w"
   stage cleanup
 }

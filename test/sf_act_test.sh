@@ -643,9 +643,8 @@ test_an_issue_closed_mid_run_abandons_the_run() {
   thread "$(dispatch_of build)" running
   issues '[]'
   : > "$REQUESTS"
-  act
-  # The cleanup in the same fire is refused while the build thread runs (#168).
-  assert_eq 1 "$act_status" "sf-act exit status"
+  acts
+  # The cleanup in the same fire waits while the build thread runs (#168).
   assert_contains "$(cat "$TEST_TMP/err")" "(running) still uses it" "stderr"
   assert_eq failed "$(status_of build)" "build"
   assert_eq "$(dispatch_of build)" "$(requests_of stop | jq -r '.stop.dispatch')" "build worker's stop request"
@@ -955,16 +954,29 @@ in_use_by() {
   w=$(wt_path)
   bd=$(dispatch_of build)
   thread "$bd" "$st"
-  # Closed before merge: the abandon fails the open tasks and asks to stop the thread, which may
-  # not have stopped by the next fire.
+  # Closed before merge: the abandon fails the open tasks and asks once to stop the thread. The
+  # cleanup in that fire waits without asking again: that stop is already in the fire's requests.
   issues '[]'
-  act
-  act
-  assert_eq 1 "$act_status" "sf-act exit status while the thread is $st"
+  : > "$REQUESTS"
+  acts
+  assert_contains "$(cat "$TEST_TMP/err")" "thread thr-$bd ($st) still uses it; a stop is already asked this fire" "stderr, abandon fire"
+  assert_eq 1 "$(requests_of stop | wc -l | tr -d ' ')" "stop requests, abandon fire"
+  # The stop never lands: each later fire keeps the worktree and asks again, 3 times at most.
+  for k in 1 2 3; do
+    acts
+    assert_contains "$(cat "$TEST_TMP/err")" "stop asked again ($k of 3)" "stderr, fire $k"
+    assert_eq "$((k + 1))" "$(requests_of stop | grep -c "\"dispatch\":\"$bd\",\"thread\":\"thr-$bd\"")" "stop requests after fire $k"
+  done
+  assert_eq 3 "$(posted_of restop | grep -c 'asking again to stop it')" "restop markers"
+  # Then a person is told, once, and later fires ask nothing and don't fail.
+  acts
+  assert_eq 1 "$(posted_of restop | grep -c 'Stop that thread in T3')" "note for a person"
+  acts
+  assert_contains "$(cat "$TEST_TMP/err")" "a person was told on #7" "stderr, quiet fire"
+  assert_eq 4 "$(requests_of stop | wc -l | tr -d ' ')" "stop requests in all"
+  assert_eq 4 "$(posted_of restop | grep -c "\"kind\":\"restop\"")" "restop markers in all"
   assert_eq 0 "$(cleanups)" "cleanups while the thread is $st"
   [ -d "$w" ] || fail "worktree removed while its thread is $st"
-  assert_contains "$(requests_of stop)" "\"dispatch\":\"$bd\"" "stop request"
-  assert_contains "$(cat "$TEST_TMP/err")" "thread thr-$bd ($st) still uses it" "stderr"
   thread "$bd" interrupted
   acts
   assert_eq 1 "$(cleanups)" "cleanups once the thread stopped"

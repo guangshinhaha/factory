@@ -27,7 +27,8 @@ t3_trusted='["OWNER","MEMBER","COLLABORATOR"]'
 # The fold: marker records ({issue, at, m}) in comment order into {runs, tasks{id: task}, disp{D: ...},
 # results{D: ...}}. A pending task whose deps are all completed turns ready after every record. A result counts only for the task's current,
 # still dispatched dispatch; only a dispatch's first result is read. A redispatch marker counts one more
-# request for a dispatch whose thread was missing. A task, dispatch, redispatch, result or status
+# request for a dispatch whose thread was missing; a restop marker one more stop request for a thread
+# that kept a worktree in use (#168). A task, dispatch, redispatch, result or status
 # marker counts only on the issue of its Run (task) or task (the rest), never from another issue. A missing outcome is failed.
 # threads: the snapshot's threads (an error when the snapshot is bad or cut short); thread(D): D's thread, a live
 # one first. TERMINAL: thread statuses that mean the turn is over.
@@ -47,9 +48,11 @@ def fold: reduce .[] as $r ({runs: [], tasks: {}, disp: {}, results: {}};
     elif $m.kind == "dispatch" then
       if .tasks[$m.task] == null or .tasks[$m.task].issue != $r.issue or .disp[$m.dispatch] != null then .
       else .tasks[$m.task] |= (.status = "dispatched" | .dispatch = $m.dispatch)
-        | .disp[$m.dispatch] = {task: $m.task, agent: $m.agent, model: $m.model, worktree: $m.worktree, at: $r.at, again: 0} end
+        | .disp[$m.dispatch] = {task: $m.task, agent: $m.agent, model: $m.model, worktree: $m.worktree, at: $r.at, again: 0, restop: 0} end
     elif $m.kind == "redispatch" then
       if .disp[$m.dispatch] == null or .tasks[.disp[$m.dispatch].task].issue != $r.issue then . else .disp[$m.dispatch].again += 1 end
+    elif $m.kind == "restop" then
+      if .disp[$m.dispatch] == null or .tasks[.disp[$m.dispatch].task].issue != $r.issue then . else .disp[$m.dispatch].restop += 1 end
     elif $m.kind == "result" then
       $m.dispatch as $d | (if $m.outcome == "succeeded" then "succeeded" else "failed" end) as $o
       | if .disp[$d] == null or .tasks[.disp[$d].task].issue != $r.issue or .results[$d] != null then .
@@ -111,7 +114,7 @@ t3_records() {
           and ((.deps // []) | type) == "array" and all((.deps // [])[]; type == "string"))
         or (.kind == "status" and (.task | type) == "string" and (.status | type) == "string")
         or (.kind == "dispatch" and (.task | type) == "string" and (.dispatch | type) == "string")
-        or ((.kind == "result" or .kind == "redispatch") and (.dispatch | type) == "string")))
+        or ((.kind == "result" or .kind == "redispatch" or .kind == "restop") and (.dispatch | type) == "string")))
     | {issue: $n, at: $at, m: .} end' "$FACTORY_T3_CACHE.raw" > "$FACTORY_T3_CACHE.new" 2> /dev/null \
     || { echo "orch-t3: issue comments of $repo not read: gh api printed no comment arrays" >&2; return 1; }
   mv "$FACTORY_T3_CACHE.new" "$FACTORY_T3_CACHE"
@@ -435,26 +438,62 @@ orch_worktree_create() {
 
 # orch_worktree_rm <worktree>: write a cleanup request naming the threads that worked there (first,
 # so a crash after the removal can't lose it), then remove the worktree (git refuses a dirty one)
-# and its branch when merged. A path git no longer has is pruned. Refused, with nothing written or
-# removed, while a thread of a dispatch on that worktree has a turn that is not over (running,
-# waiting, ...), or when there is no thread snapshot (#168): an abandoned Run's tasks are failed
-# before its threads stop.
+# and its branch when merged. A path git no longer has is pruned. Nothing is written or removed when
+# there is no thread snapshot (exit 1), or while a thread of a dispatch on that worktree has a turn
+# that is not over (running, waiting, ...: exit 3, in use) (#168). An abandon fails the open tasks and
+# asks once for a stop, which may not land, so while in use the stop is requested again, each time
+# counted by a restop marker posted first, T3_RESTOPS times at most; then one more restop marker tells
+# a person to stop the thread, and later fires ask nothing. A stop already in this fire's request file
+# is not counted.
+T3_RESTOPS=3
 orch_worktree_rm() {
   [ -n "${FACTORY_T3_REQUESTS:-}" ] || { echo "orch-t3: FACTORY_T3_REQUESTS is not set: no request file for the foreman" >&2; return 1; }
   t3_records || return 1
   _wr_b=$(git worktree list --porcelain 2> /dev/null | awk -v p="worktree $1" '$0 == p { f = 1; next } /^worktree / { f = 0 } f && /^branch / { print substr($0, 8); exit }')
   _wr_b=${_wr_b#refs/heads/}
-  _wr_req=$(t3_jq -r --arg w "$1" --arg b "$_wr_b" --arg repo "$repo" "$T3_DEFS"'fold | . as $s
+  # Two lines, `free` and the cleanup request, or six for a busy thread: busy, its dispatch, its
+  # issue, the thread and its status, the stop request, and the restop markers so far.
+  _wr_out=$(t3_jq -r --arg w "$1" --arg b "$_wr_b" --arg repo "$repo" "$T3_DEFS"'fold | . as $s
     | [.disp | to_entries[] | select(.value.worktree == $w) | .key] as $ds
     | if $snap != "yes" then error("orch-t3:no thread snapshot, so the threads that use it are unknown") else . end
-    | ([$ds[] | . as $d | thread($d) | select(. != null and (.status as $st | TERMINAL | index($st) | not)) | "\(.id) (\(.status))"]
+    | ([$ds[] | . as $d | thread($d) | select(. != null and (.status as $st | TERMINAL | index($st) | not)) | {d: $d, th: .}]
        | first) as $busy
-    | if $busy then error("orch-t3:thread \($busy) still uses it") else . end
-    | {cleanup: {repo: $repo, issue: ([$s.tasks[] | select(.dispatch as $d | $ds | index($d)) | .issue] | first // null),
+    | if $busy then "busy", $busy.d, $s.tasks[$s.disp[$busy.d].task].issue, "thread \($busy.th.id) (\($busy.th.status))",
+        ({stop: {dispatch: $busy.d, thread: $busy.th.id, title_prefix: "[\($busy.d)]"}} | tojson), $s.disp[$busy.d].restop
+      else "free", ({cleanup: {repo: $repo, issue: ([$s.tasks[] | select(.dispatch as $d | $ds | index($d)) | .issue] | first // null),
         worktree: $w, branch: (if $b == "" then null else $b end),
-        threads: [$ds[] | {dispatch: ., thread: (if $snap == "yes" then thread(.).id // null else null end)}]}} | tojson') \
+        threads: [$ds[] | {dispatch: ., thread: (thread(.).id // null)}]}} | tojson) end') \
     || { echo "orch-t3: cleanup of worktree $1 not prepared: $(t3_why)" >&2; return 1; }
-  t3_request "${_wr_req%"$t3_cr"}" || return 1
+  {
+    IFS= read -r _wr_kind
+    IFS= read -r _wr_l2
+    IFS= read -r _wr_n || :
+    IFS= read -r _wr_th || :
+    IFS= read -r _wr_stop || :
+    IFS= read -r _wr_k || :
+  } << WR_EOF
+$_wr_out
+WR_EOF
+  _wr_l2=${_wr_l2%"$t3_cr"}
+  if [ "${_wr_kind%"$t3_cr"}" = busy ]; then
+    _wr_n=${_wr_n%"$t3_cr"} _wr_th=${_wr_th%"$t3_cr"} _wr_stop=${_wr_stop%"$t3_cr"} _wr_k=${_wr_k%"$t3_cr"}
+    _wr_m="{\"kind\":\"restop\",\"dispatch\":\"$_wr_l2\"}"
+    if [ -f "$FACTORY_T3_REQUESTS" ] && grep -Fqx -- "$_wr_stop" "$FACTORY_T3_REQUESTS"; then
+      _wr_say="a stop is already asked this fire"
+    elif [ "$_wr_k" -lt "$T3_RESTOPS" ]; then
+      t3_post "$_wr_n" "factory: worktree $1 is still in use by $_wr_th; asking again to stop it ($((_wr_k + 1)) of $T3_RESTOPS)." "$_wr_m" || return 1
+      t3_request "$_wr_stop" || return 1
+      _wr_say="stop asked again ($((_wr_k + 1)) of $T3_RESTOPS)"
+    elif [ "$_wr_k" -eq "$T3_RESTOPS" ]; then
+      t3_post "$_wr_n" "factory: worktree $1 is kept: $_wr_th still uses it after $T3_RESTOPS more stop requests. Stop that thread in T3; the next fire then removes the worktree." "$_wr_m" || return 1
+      _wr_say="stop asked $T3_RESTOPS more times; a person was told on #$_wr_n"
+    else
+      _wr_say="a person was told on #$_wr_n"
+    fi
+    echo "orch-t3: worktree $1 kept: $_wr_th still uses it; $_wr_say" >&2
+    return 3
+  fi
+  t3_request "$_wr_l2" || return 1
   if [ -d "$1" ]; then
     git worktree remove "$1" > /dev/null 2>&1 || { echo "orch-t3: worktree $1 not removed (uncommitted changes?)" >&2; return 1; }
   else
