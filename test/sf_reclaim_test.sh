@@ -135,7 +135,12 @@ test_a_symbolic_link_is_never_followed() {
   mkdir -p "$TEST_TMP/elsewhere/target"
   echo precious > "$TEST_TMP/elsewhere/target/f"
   rm -rf "$wt/shell/target"
-  ln -s "$TEST_TMP/elsewhere/target" "$wt/shell/target"
+  # Git Bash copies on `ln -s` unless asked for a native link.
+  MSYS=winsymlinks:nativestrict ln -s "$TEST_TMP/elsewhere/target" "$wt/shell/target" 2> /dev/null || :
+  if [ ! -L "$wt/shell/target" ]; then
+    echo "     note: this host makes no symbolic links; nothing to test" >&2
+    return 0
+  fi
   reclaim_run
   [ -f "$TEST_TMP/elsewhere/target/f" ] || fail "a file through the link was removed"
   [ -L "$wt/shell/target" ] || fail "the link was removed"
@@ -145,7 +150,7 @@ test_a_symbolic_link_is_never_followed() {
   mv "$wt/shell" "$TEST_TMP/elsewhere/shell"
   mkdir -p "$TEST_TMP/elsewhere/shell/target"
   echo precious > "$TEST_TMP/elsewhere/shell/target/g"
-  ln -s "$TEST_TMP/elsewhere/shell" "$wt/shell"
+  MSYS=winsymlinks:nativestrict ln -s "$TEST_TMP/elsewhere/shell" "$wt/shell"
   reclaim_run
   [ -f "$TEST_TMP/elsewhere/shell/target/g" ] || fail "a file under a linked parent was removed"
 }
