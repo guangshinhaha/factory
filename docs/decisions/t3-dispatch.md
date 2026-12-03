@@ -117,6 +117,7 @@ neither counted nor escalated.
 {"stop":{"dispatch":D,"thread":TH|null,"title_prefix":"[D]"}}
 {"send":{"dispatch":D,"thread":TH|null,"title_prefix":"[D]","subject":S,"body":B}}
 {"cleanup":{"repo":R,"issue":N,"worktree":"<dir>","branch":"<name>-<n>","threads":[{"dispatch":D,"thread":TH|null}]}}
+{"schedule":{"scheduledTaskId":ID,"everyMs":180000|3600000,"was":MS,"prompt":"<the prompt, its last line naming everyMs>"}}
 ```
 
 - The foreman must give the thread the request's `title`, because that is how the snapshot finds it.
@@ -127,7 +128,54 @@ neither counted nor escalated.
   by the script itself. `sf-act` needs the path at once (`prep` reads it back), so this cannot wait
   for a request. Removal refuses a dirty tree, and the branch is deleted only if it is merged
   (`git branch -d`). `cleanup` tells the foreman to archive the listed threads.
-- The seam has no terminal or automation verbs; the schedule is a `schedule_task` call (PR 4).
+- The seam has no terminal or automation verbs. Its one schedule verb, `orch_schedule_set`, writes the
+  `schedule` request; see "Heartbeat" below.
+
+## Heartbeat (#161)
+
+A fixed 15-minute timer cost about 96 model sessions a day per repo, most finding nothing to do, and
+made a finished station wait up to 15 minutes for its next step. So each fire sets the next interval:
+
+| State | `everyMs` |
+|---|---|
+| A live Run, a station thread running, a factory PR waiting on checks, an action other than `hold`, or a dispatch this fire | 180000 (3 min) |
+| None of those | 3600000 (60 min) |
+
+Work that waits only on the owner is not in flight: a live Run whose issue is labelled `consult-shin`
+and whose one open task is its ready ship task (`sf-act` leaves that ship ready until a person removes
+the label, so `sf-state` gives `ship` every fire) counts in neither `live` nor `acts`. Such a repo settles
+at 60 minutes, so the owner's answer can take up to an hour to be picked up. Other live work in the
+repo, and a `consult-shin` issue whose stations are still running, still give 3 minutes.
+
+- **The decision is a gate script**, `sf-heartbeat`, not skill prose. It is a new script rather than a
+  part of `sf-snapshot` or `sf-state`: it must run after `sf-act`, to see this fire's dispatch requests
+  and the state `sf-act` left, while `sf-snapshot` runs before the results are posted, and `sf-state`
+  decides what to do, not when to fire again. It makes no call of its own: it reads `sf-state`'s
+  summary (`$FACTORY_STATE_SUMMARY`: `live`, `checks`, `acts`), the thread snapshot and the requests file.
+  `checks` comes from `statusCheckRollup` on the `gh pr list` call `sf-state` already makes: an open PR
+  on `<repo>-N`, `<repo>-N-*` or `debrief-<repo>-N` with a check run not `COMPLETED` or a status
+  `PENDING` or `EXPECTED`. A station thread is running when its title has the `[t3.<n>....]` tag and its
+  status is not one that ends a turn.
+- **Where the id and interval live.** A fire sees only its prompt, not its scheduled task's id, and
+  `list_scheduled_tasks` is not for a scheduled run to find its own task. So the prompt's last line
+  says both: `scheduled task <id>, every <ms> ms`. `sf-init` prints two calls: one creates the task at
+  the old 15 minutes, the second, with the id T3 returned, adds that line and sets 3 minutes, so a
+  missed second call never leaves a task at 3 minutes. The interval is T3 state in the scheduled-task
+  record, not a local file.
+- **Idempotent.** `sf-heartbeat` writes a `schedule` request only when the interval it picks differs from
+  the prompt's. The foreman answers it with one `schedule_task` call that sets `schedule.everyMs` and the
+  prompt (with its last line rewritten) together, so the next fire reads the new value. A steady state
+  makes no call.
+- **Failing safe.** Only ever those two values, so a fire that dies leaves a schedule that fires again.
+  A fire that stops early, or whose `sf-heartbeat` or `schedule_task` fails, leaves the interval as it was
+  and says so in its final line. A prompt with no id line (tasks made before #161) is never adapted.
+  The prompt is written back as the task's next one, so `sf-heartbeat` refuses one whose text before the
+  id line doesn't name `factory:foreman`: a prompt cut to its last line would otherwise stop the factory
+  without a word.
+- **Accepted costs.** A Run held on a usage limit has a failed task, so it is not live and the repo drops
+  to 60 minutes: its restart can come up to an hour after the reset. A non-hold action that fails every
+  fire (say, a cleanup of a dirty worktree) keeps the repo at 3 minutes until someone fixes it.
+- Not here: a GitHub webhook trigger with a 60-minute backstop, for after T3 Connect is available.
 
 ## Stopped without reporting
 

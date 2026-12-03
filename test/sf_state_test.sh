@@ -46,7 +46,7 @@ worktrees() { printf '{"ok":true,"result":{"worktrees":%s,"truncated":false}}\n'
 # wt <path> <branch> <issue> [agents json]: a worktree row of repo app.
 wt() { printf '{"repo":"app","path":"%s","branch":"refs/heads/%s","isMainWorktree":false,"linkedIssue":%s,"agents":%s}' "$1" "$2" "$3" "${4:-[]}"; }
 
-prs_raw() { fixture gh pr list -R "$REPO" --state open --limit 1000 --json number,headRefName,isCrossRepository; }
+prs_raw() { fixture gh pr list -R "$REPO" --state open --limit 1000 --json number,headRefName,isCrossRepository,statusCheckRollup; }
 runs() { printf '{"ok":true,"result":{"runs":%s}}\n' "$1" | fixture orch run-list; }
 # tasks <run> <json>: the Run's tasks, and an empty inbox (inbox_of sets escalations).
 tasks() {
@@ -1116,9 +1116,55 @@ test_a_consult_marker_changes_no_action() {
 test_summary_reports_free_slots_and_starts() {
   world
   FACTORY_STATE_SUMMARY=$TEST_TMP/summary.json state > /dev/null || fail "sf-state failed"
-  assert_eq '{"free":2,"starts":0}' "$(tr -d '\r' < "$TEST_TMP/summary.json")" "empty queue"
+  assert_eq '{"free":2,"starts":0,"live":0,"checks":0,"acts":0}' "$(tr -d '\r' < "$TEST_TMP/summary.json")" "empty queue"
   issues "[$(ready_issue_json 7)]"
   readied 7
   FACTORY_STATE_SUMMARY=$TEST_TMP/summary.json state > /dev/null || fail "sf-state failed"
-  assert_eq '{"free":1,"starts":1}' "$(tr -d '\r' < "$TEST_TMP/summary.json")" "one start"
+  assert_eq '{"free":1,"starts":1,"live":0,"checks":0,"acts":1}' "$(tr -d '\r' < "$TEST_TMP/summary.json")" "one start"
+}
+
+# What sf-heartbeat reads (#161): live Runs, factory PRs with a check pending (a build branch or a
+# debrief docs branch, never a fork or another branch), and actions that are not hold.
+test_summary_reports_live_runs_pending_checks_and_actions_other_than_hold() {
+  world
+  issues "[$(ready_issue_json 7),$(ready_issue_json 9 'Depends on #7')]"
+  readied 7
+  readied 9
+  runs "[$(run_json run_a 7)]"
+  tasks run_a '[{"id":"t1","status":"dispatched","title":"build"}]'
+  prs '[{"number":41,"headRefName":"someone/app-7-login","statusCheckRollup":[{"__typename":"CheckRun","status":"IN_PROGRESS","conclusion":""}]},
+    {"number":42,"headRefName":"debrief-app-5","statusCheckRollup":[{"__typename":"StatusContext","state":"PENDING"}]},
+    {"number":43,"headRefName":"app-8","statusCheckRollup":[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"SUCCESS"}]},
+    {"number":44,"headRefName":"app-9","isCrossRepository":true,"statusCheckRollup":[{"__typename":"CheckRun","status":"QUEUED"}]},
+    {"number":45,"headRefName":"feature-x","statusCheckRollup":[{"__typename":"StatusContext","state":"EXPECTED"}]},
+    {"number":46,"headRefName":"app-10","statusCheckRollup":null}]'
+  FACTORY_STATE_SUMMARY=$TEST_TMP/summary.json state > "$TEST_TMP/actions" || fail "sf-state failed"
+  assert_eq '[{"action":"hold","issue":9,"reason":"depends on open #7"}]' "$(tr -d '\r' < "$TEST_TMP/actions")" "actions"
+  assert_eq '1 2 0' "$(jq -r '"\(.live) \(.checks) \(.acts)"' "$TEST_TMP/summary.json" | tr -d '\r')" "live checks acts"
+}
+
+# A consult-shin hold waits on the owner: sf-act leaves the ship task ready until the label goes, so
+# sf-state gives `ship` every fire. That Run and its ship are not in flight for the heartbeat; other
+# work in the repo, and a consult-shin issue still building, are (#161).
+test_summary_leaves_out_a_run_waiting_only_on_consult_shin() {
+  world
+  consult='{"name":"ready"},{"name":"consult-shin"}'
+  issues "[{\"number\":7,\"labels\":[$consult],\"body\":\"\"}]"
+  readied 7
+  runs "[$(run_json run_a 7)]"
+  tasks run_a '[{"id":"t1","status":"completed","title":"build"},{"id":"t2","status":"completed","title":"review"},{"id":"t9","status":"ready","title":"ship"}]'
+  prs '[{"number":41,"headRefName":"app-7","statusCheckRollup":[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"SUCCESS"}]}]'
+  FACTORY_STATE_SUMMARY=$TEST_TMP/summary.json state > "$TEST_TMP/actions" || fail "sf-state failed"
+  assert_eq '[{"action":"ship","issue":7,"run":"run_a","task":"t9","pr":41}]' "$(tr -d '\r' < "$TEST_TMP/actions")" "actions"
+  assert_eq '0 0 0' "$(jq -r '"\(.live) \(.checks) \(.acts)"' "$TEST_TMP/summary.json" | tr -d '\r')" "only the owner's hold"
+
+  # Another live Run in the repo, and a consult-shin issue whose build is still running, are in flight.
+  issues "[{\"number\":7,\"labels\":[$consult],\"body\":\"\"},$(ready_issue_json 8),{\"number\":9,\"labels\":[$consult],\"body\":\"\"}]"
+  readied 8
+  readied 9
+  runs "[$(run_json run_a 7),$(run_json run_b 8),$(run_json run_c 9)]"
+  tasks run_b '[{"id":"b1","status":"dispatched","title":"build"}]'
+  tasks run_c '[{"id":"c1","status":"dispatched","title":"build"},{"id":"c9","status":"pending","title":"ship","deps":"[\"c1\"]"}]'
+  FACTORY_STATE_SUMMARY=$TEST_TMP/summary.json state > /dev/null || fail "sf-state failed"
+  assert_eq '2 0 0' "$(jq -r '"\(.live) \(.checks) \(.acts)"' "$TEST_TMP/summary.json" | tr -d '\r')" "with other live work"
 }

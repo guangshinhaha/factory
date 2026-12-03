@@ -31,8 +31,12 @@
 # Otherwise a closed issue's live Run gets `advance` only, for a ready `debrief` or `lessons` task
 # (they run after the merge closed the issue), or a ready `ship` task (a fire died after the merge).
 #
-# FACTORY_STATE_SUMMARY=<file>, if set, also gets {"free":F,"starts":S}: slots left free after this
-# fire's actions, and the number of `start` actions. sf-triage reads it to tell an empty queue.
+# FACTORY_STATE_SUMMARY=<file>, if set, also gets {"free":F,"starts":S,"live":L,"checks":C,"acts":A}:
+# slots left free after this fire's actions, the number of `start` actions, the repo's live Runs,
+# its open factory PRs (`<repo>-N`, `<repo>-N-*` or `debrief-<repo>-N`) with a check still pending,
+# and the actions that are not `hold`. A Run waiting only on the owner (a `consult-shin` issue whose
+# one open task is its ready ship) counts in neither live nor acts, and nor does its ship action. sf-triage reads free and starts to tell an empty queue;
+# sf-heartbeat reads live, checks and acts to pick the foreman's interval (#161).
 #
 # Facts read: open issues (one `gh issue list`, never the search API), each ready issue's
 # timeline (the last `ready` label event, and factory marker comments after it), open PRs,
@@ -134,7 +138,8 @@ if [ "$release_path" != null ] && ! jq -e --argjson n "$release_path" 'any(.[]; 
 fi
 
 # A fork PR is never the factory's, whatever its branch is named: drop it before matching.
-gh pr list -R "$repo" --state open --limit 1000 --json number,headRefName,isCrossRepository > "$tmp/prs.raw" \
+# statusCheckRollup costs no extra call; only the summary's `checks` reads it (#161).
+gh pr list -R "$repo" --state open --limit 1000 --json number,headRefName,isCrossRepository,statusCheckRollup > "$tmp/prs.raw" \
   || die "open PRs not listed (gh pr list failed)"
 jq -sc '
   if (try (length == 1 and (.[0] | type == "array" and all(.[]; (.number | type == "number" and . == floor and . >= 1 and . <= 9007199254740991) and (.headRefName | type == "string") and (.isCrossRepository | type == "boolean")))) catch false) | not then error("sf-state:shape")
@@ -488,8 +493,26 @@ def run_state:
       | select($prs[0] | map(.headRefName) | index($b) | not)
       | select(($open | index($n) | not) and ($live_objs | index("factory \($repo_lc)#\($n)") | not))
       | {action: "cleanup", issue: $n, worktree: .path}]) as $cleanups
-  | ($run_actions + $stops + $holds + $starts + $cleanups | sort_by(.issue)),
-    {free: ($capacity - ($starts | length)), starts: ($starts | length)}
+  # A check is pending while a check run is not COMPLETED or a commit status is PENDING or EXPECTED.
+  | ([$prs[0][] | (.headRefName | split("/") | last) as $h
+      | select(($h | startswith("\($name)-") and (ltrimstr("\($name)-") | test("^[0-9]+(-.*)?$")))
+          or ($h | startswith("debrief-\($name)-") and (ltrimstr("debrief-\($name)-") | test("^[0-9]+$"))))
+      | select(any((.statusCheckRollup // [])[]?; type == "object"
+          and (if has("status") then .status != "COMPLETED" else ((.state // "") | . == "PENDING" or . == "EXPECTED") end)))]
+     | length) as $checks
+  # Waiting on the owner: a live Run whose issue is labelled consult-shin and whose only open task is
+  # its ready ship task. sf-act leaves that ship ready until a person removes the label, so its Run
+  # and its ship action are not in flight for the heartbeat (#161).
+  | ([$issues[0][] | select(has_label("consult-shin")) | "factory \($repo_lc)#\(.number)"]) as $consult_objs
+  | ([$runs[] | select(.state == "live") | (.objective | lc) as $o | select($consult_objs | index($o))
+      | select(any(.tasks[]; .title == "ship" and .status == "ready")
+          and all(.tasks[]; .status == "completed" or (.title == "ship" and .status == "ready")))
+      | $o | capture("#(?<n>[0-9]+)$").n | tonumber]) as $owner_wait
+  | ($run_actions + $stops + $holds + $starts + $cleanups | sort_by(.issue)) as $actions
+  | $actions,
+    {free: ($capacity - ($starts | length)), starts: ($starts | length),
+      live: ($repo_live - ($owner_wait | length)), checks: $checks,
+      acts: ([$actions[] | select(.action != "hold" and (.action != "ship" or (.issue as $i | $owner_wait | index($i) | not)))] | length)}
 ' > "$tmp/actions" 2> "$tmp/jq.err" \
   || die "actions not computed: $(sed 's/^jq: error[^:]*: //' "$tmp/jq.err")"
 { IFS= read -r actions_line || :; IFS= read -r summary_line || :; } < "$tmp/actions"
