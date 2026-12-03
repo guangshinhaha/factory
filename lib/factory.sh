@@ -63,6 +63,9 @@ act_log() {
   printf '%s\n' "${FACTORY_ACT_LOG:-/tmp/factory-act-$(id -u)-${1%%/*}-${1#*/}.log}"
 }
 
+# common_dir <path>: the real path of the git dir the checkout at <path> shares (empty if unreadable).
+common_dir() { (cd "$1" && cd "$(git rev-parse --git-common-dir)" && pwd -P) 2> /dev/null; }
+
 is_number() {
   case "${1:-}" in
     '' | *[!0-9]*) return 1 ;;

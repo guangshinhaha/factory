@@ -217,7 +217,7 @@ worker() {
     eval "u=\${$w}"
     wpath=${u%% *}
     u=${u#* }
-    run_unit "$w" "$wpath" "${u%% *}" "${u#* }"
+    run_unit "$w" "$wpath" "${u%% *}" "${u#* }" < /dev/null
   done
 }
 n=0

@@ -271,9 +271,49 @@ Decisions:
    carries a station tag; a settle can be undone. Two more are filed in #178: a result marker that doesn't
    parse counts as posted, so its thread is settled; and `git worktree remove` deletes git-ignored files
    (`.env`) in a clean worktree, which predates this.
-4. **Not here.** The build output of a parked or between-stations Run (#173): each option needs a design call.
+4. **Not here.** The build output of a parked or between-stations Run: see Build output (#173) below.
    The T3 worktrees of threads an owner's session starts with worktree isolation (#174): they are not factory
    records, and finding them costs one `t3_thread_read` per thread. The foreman never removes a T3 worktree.
+
+## Build output (#173)
+
+On 2026-12-03 three desktop-ai-companion factory worktrees held 9.8 GB of git-ignored
+`shell/src-tauri/target`. The Mac reached 157 MB free, and T3 and four station threads failed with
+SQLITE_FULL. A worktree lives as long as its Run, and a parked Run keeps it for triage, so removing
+worktrees sooner doesn't fix this. Removing the build output inside them does.
+
+- **The repo declares its build folders**: `factory-build-dirs: <path>[,<path>...]` in CLAUDE.md, read from origin's
+  default branch (as `factory-model` is). A PR that widens the list doesn't take effect from its own branch.
+  `git clean -X` was rejected because it would delete `.env` and other ignored local files. A shared
+  `CARGO_TARGET_DIR` was rejected because it needs env that `delegate_task` can't pass. A built-in
+  per-language list would be a guess.
+- **`sf-reclaim`, a gate script the foreman runs on every fire after `sf-act`.** It is not part of `sf-act`
+  because the foreman skips `sf-act` when every action is a hold, and parked Runs are the ones that keep
+  their build output longest. A folder is removed only from a factory worktree (listed by git, directly in
+  `<checkout>.worktrees/`, on a factory branch, sharing this repo's git dir, never the main checkout), only
+  when `orch_worktree_idle` says no worker uses it or may soon, only when the path has no `.`, `..`, `.git`
+  or symlinked part, each part has exactly the declared name on disk, and it resolves inside the worktree,
+  and only when git ignores it and tracks nothing in it (matched case-insensitively). With no thread
+  snapshot nothing is removed. Everything inside a declared folder goes, `.env` included.
+- **Case (review of #180).** On a case-insensitive disk with `core.ignorecase`, `check-ignore build/`
+  matches a tracked `Build/`, and a case-sensitive `ls-files build` misses its files, so a declared `build`
+  deleted tracked files and uncommitted edits. The shell's `pwd -P` keeps the case it was given, so the
+  fix compares each path part with the names a wildcard reads from its parent, and `ls-files` uses `:(icase)`.
+  Both close the gap for ASCII only. APFS also folds beyond ASCII (the Kelvin sign U+212A opens `k`, the
+  long s U+017F opens `s`), and git folds ASCII only, so a tracked `Kit/tool.sh` with a Kelvin K was still
+  deleted from an ASCII `kit/` on disk (re-check of #180). Rather than follow a filesystem's folding rules,
+  `sf-reclaim` skips any worktree whose index holds a path with a non-ASCII byte (read with `ls-files -z`
+  under `LC_ALL=C`), and says why once. An index it can't read counts the same. Limit: a repo that tracks
+  any non-ASCII path gets no reclaim at all. Moving the folder aside and comparing `ls-files --deleted`
+  would lift that limit, at more cost and moving parts.
+- **Idle is stricter than `orch_worktree_rm`'s check.** A dispatch that is still its task's open dispatch
+  counts as in use even with no thread in the snapshot. That covers a station requested in this fire, a
+  thread the snapshot lacks, and one that ended without a result and may be nudged. Waiting costs a fire.
+  Deleting under a running build would break it.
+- **Cost.** A station that runs after a reclaim (review, verify, build r2) builds from scratch. A repo with no
+  `factory-build-dirs` line, or no declared folder present, makes no records read.
+- **Low disk.** Each run also checks free space where the checkout lives (`df -Pk`). Under 2048 MB it prints
+  `disk low: <n> MB free on <dir>`, and the foreman ends its final line with `DISK LOW`.
 
 ## Stopped without reporting
 
