@@ -36,7 +36,9 @@ Set in the target repo's CLAUDE.md, on its default branch. `sf-init` adds `facto
   Everything inside a declared folder is deleted, `.env` included; ignored files outside the declared
   folders are never touched. Read from the default branch only, so a PR can't widen it before it merges.
   A path that is absolute, has a `.`, `..`, `.git` or dash-led part, holds anything but ASCII letters,
-  digits and `._-/`, or differs in case from the folder on disk is refused. A blank inside the list, an
-  empty path, or a malformed or repeated line makes the fire remove nothing. Not added by `sf-init`.
+  digits and `._-/`, or differs in ASCII case from the folder on disk is refused. A worktree where git
+  tracks any path with a non-ASCII byte is skipped whole: macOS folds more than ASCII case (a Kelvin-sign
+  K opens `k`) and git doesn't, so such a tracked file could hide in a declared folder. A blank inside the
+  list, an empty path, or a malformed or repeated line makes the fire remove nothing. Not added by `sf-init`.
 
 In the environment: `FACTORY_MAX_RUNS` also caps the repo's live Runs (default 4); the lower of the two caps wins.

@@ -299,6 +299,13 @@ worktrees sooner doesn't fix this. Removing the build output inside them does.
   matches a tracked `Build/`, and a case-sensitive `ls-files build` misses its files, so a declared `build`
   deleted tracked files and uncommitted edits. The shell's `pwd -P` keeps the case it was given, so the
   fix compares each path part with the names a wildcard reads from its parent, and `ls-files` uses `:(icase)`.
+  Both close the gap for ASCII only. APFS also folds beyond ASCII (the Kelvin sign U+212A opens `k`, the
+  long s U+017F opens `s`), and git folds ASCII only, so a tracked `Kit/tool.sh` with a Kelvin K was still
+  deleted from an ASCII `kit/` on disk (re-check of #180). Rather than follow a filesystem's folding rules,
+  `sf-reclaim` skips any worktree whose index holds a path with a non-ASCII byte (read with `ls-files -z`
+  under `LC_ALL=C`), and says why once. An index it can't read counts the same. Limit: a repo that tracks
+  any non-ASCII path gets no reclaim at all. Moving the folder aside and comparing `ls-files --deleted`
+  would lift that limit, at more cost and moving parts.
 - **Idle is stricter than `orch_worktree_rm`'s check.** A dispatch that is still its task's open dispatch
   counts as in use even with no thread in the snapshot. That covers a station requested in this fire, a
   thread the snapshot lacks, and one that ended without a result and may be nudged. Waiting costs a fire.

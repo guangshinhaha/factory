@@ -15,7 +15,10 @@
 #   - the path is relative, of ASCII letters, digits and `._-/` only, with no `.`, `..`, `.git` or
 #     dash-led part; each part is listed in its folder with exactly that name (a case-insensitive disk
 #     would otherwise open Build/ for `build`) and is no symbolic link, and it resolves to <worktree>/<path>;
-#   - git ignores the folder and tracks no file in it, matching case-insensitively.
+#   - git ignores the folder and tracks no file in it, matching case-insensitively;
+#   - no tracked path in the worktree has a non-ASCII byte. A case-insensitive disk folds more than ASCII
+#     (macOS opens `kit` for a Kelvin-sign K, `shell` for a long s) and git folds ASCII only, so such a
+#     tracked file could sit unseen inside a declared folder. A worktree that has one is skipped whole.
 # Everything inside a declared folder is removed, ignored or not. Undeclared files (.env, local config)
 # are never touched.
 #
@@ -183,6 +186,12 @@ if [ -n "$dirs" ]; then
       log "worktree $w kept: $(sed -n 1p "$tmp/err")"
       status=1
       break
+    fi
+    # An index that can't be read counts as non-ASCII: \200 is outside the deleted range.
+    na=$({ git -C "$w" ls-files -z 2> /dev/null || printf '\200'; } | tr -d '\000-\177' | wc -c | tr -d ' ')
+    if [ "$na" != 0 ]; then
+      log "worktree $w kept: git tracks a path with a non-ASCII byte (or its index was not read), which a case-insensitive disk may fold onto a declared folder"
+      continue
     fi
     while IFS= read -r d; do reclaim "$w" "$d"; done << EOF
 $dirs

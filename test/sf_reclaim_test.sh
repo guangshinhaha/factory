@@ -320,3 +320,42 @@ test_files_tracked_under_another_case_keep_the_folder() {
   [ -f "$wt/build/tool.sh" ] || fail "a folder holding a tracked file (another case) was removed"
   assert_eq "" "$out" "stdout"
 }
+
+# Unicode case folding (re-check of #180): APFS opens `kit` for a Kelvin-sign K and `shell` for a long s;
+# git folds ASCII only, so it can't see the tracked file. A worktree with a non-ASCII tracked path is skipped.
+test_a_tracked_kelvin_sign_path_folded_onto_the_declared_folder_is_never_removed() {
+  reclaim_world
+  k=$(printf '\342\204\252')
+  echo 'kit/' >> "$wt/.gitignore"
+  mkdir -p "$wt/${k}it"
+  echo v1 > "$wt/${k}it/tool.sh"
+  git -C "$wt" add -f .gitignore "${k}it/tool.sh" && git -C "$wt" commit -qm "a tracked Kelvin-sign folder"
+  # Renamed on disk only to the ASCII spelling: the index still holds the Kelvin sign.
+  mv "$wt/${k}it" "$wt/kit.tmp" && mv "$wt/kit.tmp" "$wt/kit"
+  echo edit >> "$wt/kit/tool.sh"
+  declare_dirs 'factory-build-dirs: kit'
+  reclaim_run
+  assert_eq 0 "$rc" "exit status ($err)"
+  [ -f "$wt/kit/tool.sh" ] || fail "a tracked file under a Kelvin-sign name was removed: $out"
+  assert_eq "v1
+edit" "$(cat "$wt/kit/tool.sh")" "the uncommitted edit"
+  assert_eq "" "$out" "stdout"
+  assert_contains "$err" "non-ASCII" "stderr"
+}
+
+test_a_tracked_long_s_parent_folded_onto_the_declared_folder_is_never_removed() {
+  reclaim_world
+  s=$(printf '\305\277')
+  # On a case-insensitive disk this opens the existing shell/target/.
+  mkdir -p "$wt/${s}hell/target"
+  echo v1 > "$wt/${s}hell/target/tool.sh"
+  git -C "$wt" add -f "${s}hell/target/tool.sh" && git -C "$wt" commit -qm "a tracked long-s folder"
+  echo edit >> "$wt/${s}hell/target/tool.sh"
+  reclaim_run
+  assert_eq 0 "$rc" "exit status ($err)"
+  [ -f "$wt/${s}hell/target/tool.sh" ] || fail "a tracked file under a long-s name was removed: $out"
+  assert_eq "v1
+edit" "$(cat "$wt/${s}hell/target/tool.sh")" "the uncommitted edit"
+  kept
+  assert_eq 1 "$(printf '%s\n' "$err" | grep -c 'non-ASCII')" "the reason, said once"
+}
