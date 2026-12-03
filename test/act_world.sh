@@ -86,7 +86,7 @@ world() {
 }
 
 issues() { printf '%s\n' "$1" | fixture gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body; }
-prs() { printf '%s\n' "$1" | fixture gh pr list -R "$REPO" --state open --limit 1000 --json number,headRefName,isCrossRepository; }
+prs() { printf '%s\n' "$1" | fixture gh pr list -R "$REPO" --state open --limit 1000 --json number,headRefName,isCrossRepository,statusCheckRollup; }
 timeline() { printf '%s\n' "$1" | fixture gh api "repos/$REPO/issues/7/timeline" --paginate; }
 # open_pr <branch> <number or empty>: sf-act's `gh pr list --head` lookup (the fake skips -q).
 open_pr() { printf '%s\n' "$2" | fixture gh pr list -R "$REPO" --head "$1" --state open --json number -q '.[0].number // empty'; }

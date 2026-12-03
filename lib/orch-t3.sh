@@ -456,3 +456,15 @@ orch_worktree_rm() {
   if [ -n "$_wr_b" ]; then git branch -q -d "$_wr_b" > /dev/null 2>&1 || :; fi
   t3_ok
 }
+
+# ---- Schedule -------------------------------------------------------------------------------------
+
+# orch_schedule_set <task> <everyMs> <was>: a schedule request, the new prompt on stdin. The foreman
+# answers it with one schedule_task call that sets the interval and the prompt together (#161).
+orch_schedule_set() {
+  _ss_req=$(jq -Rsc --arg t "$1" --arg ms "$2" --arg was "$3" \
+    '{schedule: {scheduledTaskId: $t, everyMs: ($ms | tonumber), was: ($was | tonumber), prompt: sub("\\s+$"; "")}}') \
+    || { echo "orch-t3: schedule request for task $1 not prepared" >&2; return 1; }
+  t3_request "${_ss_req%"$t3_cr"}" || return 1
+  t3_ok
+}

@@ -39,6 +39,10 @@
 #   orch_worktree_create <name> <main> <base> <branch> <issue>   a worktree of the repo at <main> on a new
 #                                   branch for the issue. Output unused.
 #   orch_worktree_rm <worktree>     remove it, and its branch when merged. Output unused.
+# Schedule (the foreman's own scheduled task, #161):
+#   orch_schedule_set <task> <everyMs> <was>   set scheduled task <task> to fire every <everyMs> ms, with the
+#                                   new prompt on stdin; <was> is the interval it has now, kept if the
+#                                   call fails. Output unused.
 
 # shellcheck source=lib/orch-t3.sh disable=SC2154 # root comes from the caller
 . "$root/lib/orch-t3.sh"

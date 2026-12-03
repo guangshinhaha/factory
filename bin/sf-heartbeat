@@ -1,0 +1,102 @@
+#!/bin/sh
+# shellcheck disable=SC2016 # jq programs in single quotes
+# sf-heartbeat: pick the foreman's next interval from what is in flight, and ask for it only when it
+# changes (#161). It reads files the fire already wrote and makes no GitHub or T3 call of its own.
+# Usage: sf-heartbeat < prompt
+#   stdin is the fire's prompt, unchanged. Its last non-empty line names the scheduled task and the
+#   interval it fires at now: `scheduled task <id>, every <ms> ms` (sf-init writes it).
+# Reads $FACTORY_STATE_SUMMARY (sf-state's summary: live, checks, acts), $FACTORY_T3_THREADS (the
+# snapshot) and $FACTORY_T3_REQUESTS (this fire's requests; absent when there are none).
+#
+# Fast, every 180000 ms (3 min), when any of these holds; slow, every 3600000 ms (60 min), otherwise:
+#   a live Run (live), a factory PR with a pending check (checks), an action other than hold (acts),
+#   a station thread whose turn is not over (a `[t3.<n>....]` tag, status not terminal), or a dispatch
+#   request this fire. Only ever those two values, so a fire that dies leaves one that fires again.
+# A changed interval is a schedule request (orch_schedule_set) whose prompt is stdin with its last
+# line rewritten to the new interval; the foreman makes it one schedule_task call.
+#
+# Prints one line:
+#   heartbeat: every <ms> ms, unchanged (<why>)
+#   heartbeat: every <ms> ms, was <ms> (<why>): requested
+#   heartbeat: not adapted: the prompt names no scheduled task and interval; the schedule stays as it is
+# Exit 0: decided (a request written, or none needed or possible). 1: a file not read, or the
+# request not written: nothing requested, the schedule stays as it is. 2: bad arguments.
+set -u
+
+me=sf-heartbeat
+root=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=lib/factory.sh
+. "$root/lib/factory.sh"
+# shellcheck source=lib/orch.sh
+. "$root/lib/orch.sh"
+need_jq
+
+FAST=180000
+SLOW=3600000
+
+[ $# -eq 0 ] || usage_error "usage: sf-heartbeat < prompt"
+summary=${FACTORY_STATE_SUMMARY:-}
+threads=${FACTORY_T3_THREADS:-}
+[ -n "$summary" ] || usage_error "FACTORY_STATE_SUMMARY is not set: no sf-state summary to read"
+[ -n "$threads" ] || usage_error "FACTORY_T3_THREADS is not set: no thread snapshot to read"
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/sf-heartbeat.XXXXXX") || die "temp dir not created"
+trap 'rm -rf "$tmp"' EXIT
+
+cat > "$tmp/prompt" || die "prompt not read"
+# The last non-empty line, with a CR dropped (a prompt pasted on Windows).
+last=
+while IFS= read -r l || [ -n "$l" ]; do
+  l=${l%"$cr"}
+  [ -z "$l" ] || last=$l
+done < "$tmp/prompt"
+id='' now=''
+case $last in
+  'scheduled task '*', every '*' ms')
+    id=${last#scheduled task }
+    id=${id%%, every *}
+    now=${last##*, every }
+    now=${now% ms}
+    case $id in '' | *[!A-Za-z0-9._:-]*) id='' ;; esac
+    case $now in '' | *[!0-9]*) now='' ;; esac
+    ;;
+esac
+if [ -z "$id" ] || [ -z "$now" ]; then
+  echo "heartbeat: not adapted: the prompt names no scheduled task and interval; the schedule stays as it is"
+  exit 0
+fi
+
+# What is in flight, as `<count> <what>` lines; none means slow.
+jq_lf -r 'if type == "object" and all(.live, .checks, .acts; type == "number") then
+    (select(.live > 0) | "\(.live) live Run(s)"), (select(.checks > 0) | "\(.checks) PR(s) waiting on checks"),
+    (select(.acts > 0) | "\(.acts) action(s) to act on")
+  else error("shape") end' "$summary" > "$tmp/why" 2> /dev/null \
+  || die "sf-state summary not read: $summary; the schedule stays at $now ms"
+jq_lf -r '["completed","idle","interrupted","failed","cancelled","rolled_back"] as $over
+  | if type == "object" and (.threads | type) == "array" then
+      [.threads[] | objects | select((.title | type) == "string" and (.title | test("^\\[t3\\.[0-9]+\\.[^][ ]+\\]") or test("\\[t3\\.[0-9]+\\.[^][ ]+\\]$"))
+        and (.status as $s | $over | index($s) | not))] | length | select(. > 0) | "\(.) station thread(s) running"
+    else error("shape") end' "$threads" >> "$tmp/why" 2> /dev/null \
+  || die "thread snapshot not read: $threads; the schedule stays at $now ms"
+if [ -n "${FACTORY_T3_REQUESTS:-}" ] && [ -f "$FACTORY_T3_REQUESTS" ]; then
+  jq_lf -rs '[.[] | objects | select(has("dispatch"))] | length | select(. > 0) | "\(.) dispatch(es) this fire"' \
+    "$FACTORY_T3_REQUESTS" >> "$tmp/why" 2> /dev/null \
+    || die "requests not read: $FACTORY_T3_REQUESTS; the schedule stays at $now ms"
+fi
+
+why=
+while IFS= read -r l; do why=${why:+$why, }$l; done < "$tmp/why"
+if [ -n "$why" ]; then want=$FAST; else want=$SLOW why="nothing in flight"; fi
+
+if [ "$want" = "$now" ]; then
+  echo "heartbeat: every $want ms, unchanged ($why)"
+  exit 0
+fi
+
+# The same prompt, its last non-empty line naming the new interval.
+awk -v line="scheduled task $id, every $want ms" '
+  { sub(/\r$/, "") } NR == FNR { if (length($0)) last = FNR; next } { print (FNR == last ? line : $0) }' \
+  "$tmp/prompt" "$tmp/prompt" > "$tmp/new" || die "new prompt not written; the schedule stays at $now ms"
+orch_schedule_set "$id" "$want" "$now" < "$tmp/new" > /dev/null \
+  || die "schedule request not written; the schedule stays at $now ms"
+echo "heartbeat: every $want ms, was $now ($why): requested"
