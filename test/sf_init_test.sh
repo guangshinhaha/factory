@@ -364,7 +364,8 @@ test_prints_the_schedule_task_call_and_reports_the_foreman_unscheduled() {
   assert_contains "$out" "$REPO set up except the foreman schedule"
   call=$(schedule_call "$TEST_TMP/out")
   assert_eq factory-acme/app "$(printf '%s' "$call" | jq -r .title | tr -d '\r')" "task title"
-  assert_eq 180000 "$(printf '%s' "$call" | jq -r .schedule.everyMs | tr -d '\r')" "interval"
+  # The old 15 minutes until the second call: a missed one never leaves the task at 3 minutes.
+  assert_eq 900000 "$(printf '%s' "$call" | jq -r .schedule.everyMs | tr -d '\r')" "interval"
   assert_eq interval "$(printf '%s' "$call" | jq -r .schedule.type | tr -d '\r')" "schedule type"
   assert_contains "$(printf '%s' "$call" | jq -r .prompt)" "factory:foreman skill with the argument acme/app"
   assert_eq 1 "$(count_calls "gh pr create")" "PRs"
@@ -381,5 +382,6 @@ test_prints_the_call_that_puts_the_task_id_and_interval_in_the_prompt() {
   assert_eq "$create
 
 scheduled task <id>, every 180000 ms" "$(printf '%s' "$update" | jq -r .prompt | tr -d '\r')" "prompt"
-  assert_eq "prompt,scheduledTaskId" "$(printf '%s' "$update" | jq -r 'keys | join(",")' | tr -d '\r')" "fields"
+  assert_eq "prompt,schedule,scheduledTaskId" "$(printf '%s' "$update" | jq -r 'keys | join(",")' | tr -d '\r')" "fields"
+  assert_eq "interval 180000" "$(printf '%s' "$update" | jq -r '"\(.schedule.type) \(.schedule.everyMs)"' | tr -d '\r')" "interval"
 }

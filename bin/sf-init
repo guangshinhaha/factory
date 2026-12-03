@@ -17,9 +17,10 @@
 #     Never pushes the default branch, and runs none of the repo's git hooks (see below).
 #  3. The foreman's schedule: a shell can't call T3's tools, so sf-init prints the exact
 #     `schedule_task` calls for the agent to make, and ends `foreman: not scheduled`. The first makes
-#     the task (title factory-<owner>/<repo>, every 3 min, prompt running factory:foreman). The
+#     the task (title factory-<owner>/<repo>, every 15 min, prompt running factory:foreman). The
 #     second, once T3 has given the task its id, ends the prompt with `scheduled task <id>, every
-#     180000 ms`: a fire sees only its prompt, and sf-heartbeat reads its id and interval there (#161).
+#     180000 ms` and sets that interval: a fire sees only its prompt, and sf-heartbeat reads its id
+#     and interval there (#161). A missed second call leaves the old 15 minutes, never 3.
 #
 # Before any write it checks that gantry's gates, which sf-act runs, resolve on this PATH, and
 # fails naming the missing command.
@@ -238,14 +239,14 @@ grep -Eq '^[[:space:]]*factory-merge-target:' "$tmp/claude" \
 # 3. The foreman's schedule. Only an agent can call schedule_task (and list_scheduled_tasks to see
 # whether it exists).
 auto=factory-$repo
-# The interval starts fast; the first fire moves it to what the repo needs (sf-heartbeat).
+# Made at the old 15 minutes; the second call sets 3, and from then on each fire picks (sf-heartbeat).
 prompt="Run the factory foreman for $repo: invoke the factory:foreman skill with the argument $repo, in the repo's main checkout at $ws."
 # shellcheck disable=SC2016 # jq program in single quotes
 call=$(jq_lf -cn --arg t "$auto" --arg p "$prompt" \
-  '{title: $t, prompt: $p, schedule: {type: "interval", everyMs: 180000}, bindToCurrentThread: false, freshSession: true}')
+  '{title: $t, prompt: $p, schedule: {type: "interval", everyMs: 900000}, bindToCurrentThread: false, freshSession: true}')
 # shellcheck disable=SC2016 # jq program in single quotes
 update=$(jq_lf -cn --arg p "$prompt" \
-  '{scheduledTaskId: "<id>", prompt: "\($p)\n\nscheduled task <id>, every 180000 ms"}')
+  '{scheduledTaskId: "<id>", schedule: {type: "interval", everyMs: 180000}, prompt: "\($p)\n\nscheduled task <id>, every 180000 ms"}')
 echo "$me: foreman: not scheduled (T3 scheduled tasks can only be made by an agent)"
 # printf, not echo: a POSIX echo turns the prompt's \n into a line break.
 printf '%s\n' "$me: if list_scheduled_tasks has no task titled $auto, call schedule_task with: $call" \

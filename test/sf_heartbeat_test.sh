@@ -114,6 +114,22 @@ more text"; do
   assert_eq 0 "$(count_calls "orch schedule-set")" "schedule requests"
 }
 
+# The prompt is written back as the task's next one, so one that no longer runs the foreman (cut to
+# its last line, or retyped) is never written: the factory would stop without a word.
+test_a_prompt_that_does_not_run_the_foreman_is_not_written_back() {
+  world
+  summary 0 0 0
+  for p in "scheduled task $ID, every 180000 ms" "
+
+scheduled task $ID, every 180000 ms" "Run the factory foreman for acme/app.
+
+scheduled task $ID, every 180000 ms"; do
+    out=$(printf '%s\n' "$p" | sh "$TEST_TMP/plugin/bin/sf-heartbeat" | tr -d '\r') || fail "exit $?"
+    assert_eq "heartbeat: not adapted: the prompt does not run factory:foreman before its scheduled task line; the schedule stays as it is" "$out" "[$p]"
+  done
+  assert_eq 0 "$(count_calls "orch schedule-set")" "schedule requests"
+}
+
 test_a_missing_or_bad_input_requests_nothing() {
   world
   rm -f "$FACTORY_STATE_SUMMARY"

@@ -4,12 +4,14 @@
 # changes (#161). It reads files the fire already wrote and makes no GitHub or T3 call of its own.
 # Usage: sf-heartbeat < prompt
 #   stdin is the fire's prompt, unchanged. Its last non-empty line names the scheduled task and the
-#   interval it fires at now: `scheduled task <id>, every <ms> ms` (sf-init writes it).
+#   interval it fires at now: `scheduled task <id>, every <ms> ms` (sf-init writes it). The text
+#   before that line must name factory:foreman, or nothing is written back.
 # Reads $FACTORY_STATE_SUMMARY (sf-state's summary: live, checks, acts), $FACTORY_T3_THREADS (the
 # snapshot) and $FACTORY_T3_REQUESTS (this fire's requests; absent when there are none).
 #
 # Fast, every 180000 ms (3 min), when any of these holds; slow, every 3600000 ms (60 min), otherwise:
-#   a live Run (live), a factory PR with a pending check (checks), an action other than hold (acts),
+#   a live Run (live), a factory PR with a pending check (checks), an action other than hold (acts;
+#   sf-state leaves out a Run waiting only on the owner's consult-shin label, and its ship action),
 #   a station thread whose turn is not over (a `[t3.<n>....]` tag, status not terminal), or a dispatch
 #   request this fire. Only ever those two values, so a fire that dies leaves one that fires again.
 # A changed interval is a schedule request (orch_schedule_set) whose prompt is stdin with its last
@@ -19,6 +21,7 @@
 #   heartbeat: every <ms> ms, unchanged (<why>)
 #   heartbeat: every <ms> ms, was <ms> (<why>): requested
 #   heartbeat: not adapted: the prompt names no scheduled task and interval; the schedule stays as it is
+#   heartbeat: not adapted: the prompt does not run factory:foreman before its scheduled task line; ...
 # Exit 0: decided (a request written, or none needed or possible). 1: a file not read, or the
 # request not written: nothing requested, the schedule stays as it is. 2: bad arguments.
 set -u
@@ -44,11 +47,12 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/sf-heartbeat.XXXXXX") || die "temp dir not crea
 trap 'rm -rf "$tmp"' EXIT
 
 cat > "$tmp/prompt" || die "prompt not read"
-# The last non-empty line, with a CR dropped (a prompt pasted on Windows).
-last=
+# The last non-empty line, with a CR dropped (a prompt pasted on Windows), and the text before it.
+last='' body=''
 while IFS= read -r l || [ -n "$l" ]; do
   l=${l%"$cr"}
-  [ -z "$l" ] || last=$l
+  [ -n "$l" ] || continue
+  body=$body$last$nl last=$l
 done < "$tmp/prompt"
 id='' now=''
 case $last in
@@ -65,6 +69,15 @@ if [ -z "$id" ] || [ -z "$now" ]; then
   echo "heartbeat: not adapted: the prompt names no scheduled task and interval; the schedule stays as it is"
   exit 0
 fi
+# The prompt is written back as the task's next one: a cut or retyped prompt that no longer runs the
+# foreman would stop the factory without a word, so it is never written.
+case $body in
+  *factory:foreman*) ;;
+  *)
+    echo "heartbeat: not adapted: the prompt does not run factory:foreman before its scheduled task line; the schedule stays as it is"
+    exit 0
+    ;;
+esac
 
 # What is in flight, as `<count> <what>` lines; none means slow.
 jq_lf -r 'if type == "object" and all(.live, .checks, .acts; type == "number") then

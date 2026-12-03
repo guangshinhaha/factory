@@ -141,6 +141,12 @@ made a finished station wait up to 15 minutes for its next step. So each fire se
 | A live Run, a station thread running, a factory PR waiting on checks, an action other than `hold`, or a dispatch this fire | 180000 (3 min) |
 | None of those | 3600000 (60 min) |
 
+Work that waits only on the owner is not in flight: a live Run whose issue is labelled `consult-shin`
+and whose one open task is its ready ship task (`sf-act` leaves that ship ready until a person removes
+the label, so `sf-state` gives `ship` every fire) counts in neither `live` nor `acts`. Such a repo settles
+at 60 minutes, so the owner's answer can take up to an hour to be picked up. Other live work in the
+repo, and a `consult-shin` issue whose stations are still running, still give 3 minutes.
+
 - **The decision is a gate script**, `sf-heartbeat`, not skill prose. It is a new script rather than a
   part of `sf-snapshot` or `sf-state`: it must run after `sf-act`, to see this fire's dispatch requests
   and the state `sf-act` left, while `sf-snapshot` runs before the results are posted, and `sf-state`
@@ -152,9 +158,10 @@ made a finished station wait up to 15 minutes for its next step. So each fire se
   status is not one that ends a turn.
 - **Where the id and interval live.** A fire sees only its prompt, not its scheduled task's id, and
   `list_scheduled_tasks` is not for a scheduled run to find its own task. So the prompt's last line
-  says both: `scheduled task <id>, every <ms> ms`. `sf-init` prints two calls: one creates the task
-  (every 3 min), the second, with the id T3 returned, adds that line. The interval is T3 state in the
-  scheduled-task record, not a local file.
+  says both: `scheduled task <id>, every <ms> ms`. `sf-init` prints two calls: one creates the task at
+  the old 15 minutes, the second, with the id T3 returned, adds that line and sets 3 minutes, so a
+  missed second call never leaves a task at 3 minutes. The interval is T3 state in the scheduled-task
+  record, not a local file.
 - **Idempotent.** `sf-heartbeat` writes a `schedule` request only when the interval it picks differs from
   the prompt's. The foreman answers it with one `schedule_task` call that sets `schedule.everyMs` and the
   prompt (with its last line rewritten) together, so the next fire reads the new value. A steady state
@@ -162,6 +169,12 @@ made a finished station wait up to 15 minutes for its next step. So each fire se
 - **Failing safe.** Only ever those two values, so a fire that dies leaves a schedule that fires again.
   A fire that stops early, or whose `sf-heartbeat` or `schedule_task` fails, leaves the interval as it was
   and says so in its final line. A prompt with no id line (tasks made before #161) is never adapted.
+  The prompt is written back as the task's next one, so `sf-heartbeat` refuses one whose text before the
+  id line doesn't name `factory:foreman`: a prompt cut to its last line would otherwise stop the factory
+  without a word.
+- **Accepted costs.** A Run held on a usage limit has a failed task, so it is not live and the repo drops
+  to 60 minutes: its restart can come up to an hour after the reset. A non-hold action that fails every
+  fire (say, a cleanup of a dirty worktree) keeps the repo at 3 minutes until someone fixes it.
 - Not here: a GitHub webhook trigger with a 60-minute backstop, for after T3 Connect is available.
 
 ## Stopped without reporting

@@ -1142,3 +1142,29 @@ test_summary_reports_live_runs_pending_checks_and_actions_other_than_hold() {
   assert_eq '[{"action":"hold","issue":9,"reason":"depends on open #7"}]' "$(tr -d '\r' < "$TEST_TMP/actions")" "actions"
   assert_eq '1 2 0' "$(jq -r '"\(.live) \(.checks) \(.acts)"' "$TEST_TMP/summary.json" | tr -d '\r')" "live checks acts"
 }
+
+# A consult-shin hold waits on the owner: sf-act leaves the ship task ready until the label goes, so
+# sf-state gives `ship` every fire. That Run and its ship are not in flight for the heartbeat; other
+# work in the repo, and a consult-shin issue still building, are (#161).
+test_summary_leaves_out_a_run_waiting_only_on_consult_shin() {
+  world
+  consult='{"name":"ready"},{"name":"consult-shin"}'
+  issues "[{\"number\":7,\"labels\":[$consult],\"body\":\"\"}]"
+  readied 7
+  runs "[$(run_json run_a 7)]"
+  tasks run_a '[{"id":"t1","status":"completed","title":"build"},{"id":"t2","status":"completed","title":"review"},{"id":"t9","status":"ready","title":"ship"}]'
+  prs '[{"number":41,"headRefName":"app-7","statusCheckRollup":[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"SUCCESS"}]}]'
+  FACTORY_STATE_SUMMARY=$TEST_TMP/summary.json state > "$TEST_TMP/actions" || fail "sf-state failed"
+  assert_eq '[{"action":"ship","issue":7,"run":"run_a","task":"t9","pr":41}]' "$(tr -d '\r' < "$TEST_TMP/actions")" "actions"
+  assert_eq '0 0 0' "$(jq -r '"\(.live) \(.checks) \(.acts)"' "$TEST_TMP/summary.json" | tr -d '\r')" "only the owner's hold"
+
+  # Another live Run in the repo, and a consult-shin issue whose build is still running, are in flight.
+  issues "[{\"number\":7,\"labels\":[$consult],\"body\":\"\"},$(ready_issue_json 8),{\"number\":9,\"labels\":[$consult],\"body\":\"\"}]"
+  readied 8
+  readied 9
+  runs "[$(run_json run_a 7),$(run_json run_b 8),$(run_json run_c 9)]"
+  tasks run_b '[{"id":"b1","status":"dispatched","title":"build"}]'
+  tasks run_c '[{"id":"c1","status":"dispatched","title":"build"},{"id":"c9","status":"pending","title":"ship","deps":"[\"c1\"]"}]'
+  FACTORY_STATE_SUMMARY=$TEST_TMP/summary.json state > /dev/null || fail "sf-state failed"
+  assert_eq '2 0 0' "$(jq -r '"\(.live) \(.checks) \(.acts)"' "$TEST_TMP/summary.json" | tr -d '\r')" "with other live work"
+}
