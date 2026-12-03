@@ -91,7 +91,7 @@ it shows as failed in T3, and `factory:triage` by hand lists the same issues.
   written by `sf-snapshot` from the saved pages of `t3_thread_list` (`id` is its `threadId`; `total` is the largest count
   a page names; a thread on two pages keeps its newest row). The foreman doesn't write or reshape it itself: every tool
   call re-reads the whole fire, so the calls it spent on this were most of an idle run's cost (#155). `sf-snapshot` also
-  lists the finished station threads with no result marker. A snapshot holding
+  lists the finished station threads with no result marker, and the ones to settle (#168). A snapshot holding
   fewer ids than `total` is refused as cut short, so a missing page can't pass as a missing thread
   and get a station dispatched twice (#144). A thread belongs to the dispatch whose id, in brackets, starts its title
   (`[D] acme/app#7 build`) or ends it (the earlier form). If several match, a live one wins. A missing or malformed snapshot fails
@@ -228,6 +228,39 @@ it, and it costs no tool call beyond the listing.
 **Cost.** Two wakes close together make two fires, and the second usually finds nothing to do. One wake also
 replaces up to one timer interval of waiting per station handoff. With wakes moving live Runs forward, the
 3-minute interval for a running station (#161) mostly acts as the backstop.
+
+## Settle and reclaim (#168)
+
+The owner couldn't tell which threads were done, and the disk filled up. Read from T3 on 2026-12-03:
+
+- **Station threads have no T3 worktree of their own.** They are dispatched with `isolation: shared`, and
+  `t3_thread_read` reports the foreman's own worktree (branch `t3/run-factory-foreman`) as each one's
+  `worktreePath`. The only worktrees a Run owns are the factory's `<checkout>.worktrees/<name>`.
+- **Settling removes nothing.** The factory-live-test verify thread was settled at 06:02:08Z and the
+  worktree it reports was still on disk afterwards. Settled threads stay in `t3_thread_list`, so the
+  snapshot still finds them.
+- `t3_thread_list` rows carry `createdBy` and `settled` but no `worktreePath`; only `t3_thread_read` has that.
+
+Decisions:
+
+1. **Settle.** `sf-snapshot` prints `settle <issue> <dispatch> <threadId>` for a thread whose title has a
+   `[t3.<n>....]` tag, whose turn is over, whose dispatch has a trusted result marker on its issue, and whose
+   row says `createdBy` `"agent"` and `settled` `false`. The foreman settles each one in step 3. The foreman's
+   own thread, a triage batch and a thread a person made have no tag or no `agent` maker, so they never match,
+   and a row without those two fields is never settled. A result posted in a fire is settled by the next one.
+   A station thread that ended without a result stays unsettled: it is the one a person may want to read.
+2. **Worktrees.** Removal stays where it was: `sf-state`'s `cleanup` (closed issue, no live Run, no agent,
+   no open PR on the branch) and `orch_worktree_rm`. `orch_worktree_rm` now also refuses while any thread of a
+   dispatch on that worktree has a turn that is not over (running, waiting), or when there is no snapshot. An
+   abandon fails the open tasks and asks for a stop in the same fire, so `sf-state` saw no agent while the thread
+   still ran, and the worktree was removed under it. The other refusals are unchanged: a dirty worktree or one
+   with untracked files (`git status --porcelain`, and `git worktree remove` without `--force`), another repo's
+   checkout, and an unreadable one. A branch is deleted only with `git branch -d`, so commits that are on no
+   other branch stay on it. A detached worktree never matches a factory branch name, so it is never removed.
+   A stopped (parked) Run keeps its worktree for triage.
+3. **Not here.** The build output of a parked or between-stations Run (#173): each option needs a design call.
+   The T3 worktrees of threads an owner's session starts with worktree isolation (#174): they are not factory
+   records, and finding them costs one `t3_thread_read` per thread. The foreman never removes a T3 worktree.
 
 ## Stopped without reporting
 
