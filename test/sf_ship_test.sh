@@ -1210,3 +1210,59 @@ test_an_owner_readied_high_risk_issue_still_merges_as_before() {
   assert_merges
   assert_eq 0 "$(count_calls "gh pr view 9 -R $REPO --json labels")" "PR label reads"
 }
+
+test_a_pr_adding_the_auto_ready_opt_in_line_waits_for_the_owner() {
+  world auto
+  commit CLAUDE.md "$(printf '# app\n\nshinstack-mode: auto\nfactory-merge-target: dev\nfactory-auto-ready: true\n')"
+  in_pr
+  assert_held "the PR changes the merge settings in CLAUDE.md"
+}
+
+test_a_pr_changing_a_misspelled_opt_in_line_also_waits() {
+  world auto
+  base_settings '# app\n\nshinstack-mode: auto\nfactory-merge-target: dev\nfactory-autoready: false\n'
+  commit CLAUDE.md "$(printf '# app\n\nshinstack-mode: auto\nfactory-merge-target: dev\nFactory-AutoReady: true\n')"
+  in_pr
+  assert_held "the PR changes the merge settings in CLAUDE.md"
+}
+
+# risky_world: an auto-readied low-risk issue, with gantry-style globs on the base.
+risky_world() {
+  world auto
+  issue_labels ready,auto-readied,risk:low
+  timeline "[$READIED,$AUTO_LABELED,$(intake_result low)]"
+  pr_labels ''
+  on_main .github/gantry-risky-paths "$(printf 'Dockerfile\n/deploy/**\nschema.prisma\nlefthook.yml\n')"
+}
+
+test_a_slashless_risky_glob_matches_at_any_depth() {
+  risky_world
+  pr_commit svc/Dockerfile x
+  assert_held "auto-readied and the PR changes risky paths: svc/Dockerfile"
+}
+
+test_a_risky_glob_with_a_leading_slash_matches_from_the_root() {
+  risky_world
+  pr_commit deploy/run.sh x
+  assert_held "auto-readied and the PR changes risky paths: deploy/run.sh"
+}
+
+test_a_slashless_file_name_glob_matches_in_a_subfolder() {
+  risky_world
+  pr_commit db/schema.prisma x
+  assert_held "auto-readied and the PR changes risky paths: db/schema.prisma"
+}
+
+test_a_nested_lefthook_config_waits_for_the_owner() {
+  risky_world
+  pr_commit pkg/lefthook.yml x
+  assert_held "pkg/lefthook.yml"
+}
+
+test_a_capitalised_risk_label_counts() {
+  world auto
+  issue_labels ready,auto-readied,Risk:Moderate
+  timeline "[$READIED,$AUTO_LABELED,$(intake_result low)]"
+  pr_labels ''
+  assert_held "auto-readied and is risk moderate"
+}
