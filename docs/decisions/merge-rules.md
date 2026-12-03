@@ -16,3 +16,5 @@ hold a PR; none of them allows a merge the mode refuses.
   `.github/factory-merge-gates` (one repo's own, such as its merge checks). Neither is read from the PR.
 - **Approval:** the owner runs the pinned `gh pr merge` command in the issue comment. A label would
   not do: a worker's `gh` token can remove it.
+- **Auto-readied issues (#159):** park at moderate or high risk, or on a risky path, even when
+  everything above allows the merge. See `auto-ready.md`.

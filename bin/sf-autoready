@@ -1,0 +1,309 @@
+#!/bin/sh
+# sf-autoready: may the factory label an issue `ready` by itself (#159)? The one place that decides;
+# triage proposes, this script refuses anything outside the rules.
+# Usage: sf-autoready check owner/repo              the repo-wide rules only: ON, or OFF: <why>
+#        sf-autoready check owner/repo N [opts]     every rule for issue N, no writes: ELIGIBLE #N
+#        sf-autoready ready owner/repo N [opts]     every rule again, then readies it: READIED #N
+# opts:  --done-when FILE   a Done when the factory drafted, for an issue without one
+#        --decided FILE     product calls the factory decided, for `## Decided`
+#
+# Repo-wide, read from GitHub (never a checkout):
+#  0. Private repos only. A public repo (any visibility but `private`) is off until agents mark the
+#     issues they file with a follow-up marker (#177): until then an agent's issue looks like the
+#     owner's, and an agent can copy a stranger's text into one.
+#  1. Opt-in: CLAUDE.md on the default branch has exactly one line that counts
+#     (auto_ready_settings in lib/factory.sh: outside code fences and HTML comments, starting like
+#     `factory-auto-ready`), and it is `factory-auto-ready: true`. Missing, repeated or
+#     misspelled: off.
+#  2. Kill switch: an open issue or PR labelled `auto-ready-off`.
+#  3. An open `needs-shin` issue that was auto-readied (labelled `auto-readied`, or named by an
+#     auto-ready marker): off until the owner clears it.
+#  4. Caps: 1 in flight (open issues not in `icebox` labelled `auto-readied`, or labelled `ready` and
+#     named by an auto-ready marker), and 3 auto-ready markers from people with write access in the
+#     last 24 hours.
+# Per issue:
+#  5. Open, not a PR, none of ready, needs-shin, icebox, epic, consult-shin, auto-readied,
+#     auto-ready-off.
+#  6. Provenance: author_association OWNER. A body marker `<!-- factory:{"kind":"follow-up",
+#     "parent":P} -->` (on one line or several) makes it a station follow-up: it qualifies only
+#     when P has a `ready` label event and no sign it was auto-readied (an auto-readied parent
+#     never qualifies its children). An unreadable factory marker in the body counts as one.
+#  7. A `## Done when` with text; --done-when drafts one for an issue without.
+#  8. No `## Open...` section with text, unless --decided records the picks.
+#  9. Every `Depends on #N` is closed.
+# 10. A drafted Done when or decided picks: the title, body and factory text name none of what
+#     still waits for the owner (#129): spending or credentials, prod deploys, deleting or
+#     migrating real data, weakening tests or CI, merge checks. A match refuses. Best effort: it
+#     catches common wording, and triage's own rule is the main guard.
+#
+# `ready` writes, in this order, so a crash midway only uses up a cap: the auto-ready marker
+# comment on the issue, the drafted text into the body, then `auto-readied` and `ready` in one edit.
+# sf-ship parks the PR of an issue that was ever auto-readied at moderate or high risk (#159).
+#
+# Last line of stdout: ON, OFF: <why>, ELIGIBLE #N, READIED #N or REFUSED: <why>.
+# Exit 0: on, eligible or readied. 1: off or refused; nothing written. 2: bad arguments, or a read
+# or write failed (stderr says which; a failed write may have left the marker).
+set -u
+
+me=sf-autoready
+root=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=lib/factory.sh
+. "$root/lib/factory.sh"
+need_jq
+
+DAY_CAP=3
+FLIGHT_CAP=1
+
+usage="usage: sf-autoready check owner/repo [N [--done-when FILE] [--decided FILE]] | sf-autoready ready owner/repo N [--done-when FILE] [--decided FILE]"
+cmd=${1:-}
+case "$cmd" in
+  check | ready) shift ;;
+  *) usage_error "$usage" ;;
+esac
+[ $# -ge 1 ] || usage_error "$usage"
+repo=$1
+shift
+case "$repo" in
+  */*) ;;
+  *) usage_error "repo [$repo] is not owner/repo" ;;
+esac
+issue=
+if [ $# -gt 0 ] && is_number "$1"; then
+  issue=$1
+  shift
+fi
+[ -n "$issue" ] || [ "$cmd" = check ] || usage_error "$usage"
+drafted='' decided=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --done-when | --decided)
+      [ -n "$issue" ] || usage_error "$1 needs an issue number"
+      [ $# -ge 2 ] || usage_error "$1 needs a file"
+      if [ ! -s "$2" ] || ! grep -q '[^[:space:]]' "$2"; then usage_error "$1 file [$2] is empty or missing"; fi
+      if [ "$1" = --done-when ]; then drafted=$2; else decided=$2; fi
+      shift 2
+      ;;
+    *) usage_error "$usage" ;;
+  esac
+done
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/sf-autoready.XXXXXX") || die "temp dir not created"
+trap 'rm -rf "$tmp"' EXIT
+
+broken() {
+  echo "$me: $*" >&2
+  exit 2
+}
+off() {
+  echo "OFF: $*"
+  exit 1
+}
+refuse() {
+  echo "REFUSED: $*"
+  exit 1
+}
+
+# pages <file>: a paginated REST read is one or more arrays of objects, and nothing else.
+pages() {
+  jq -cs 'if length > 0 and all(.[]; type == "array") then add else error("shape") end
+    | if all(.[]; type == "object") then . else error("shape") end' "$1" 2> /dev/null
+}
+
+# Markers as sf-state reads them: people with write access, a comment's last non-empty line only.
+# shellcheck disable=SC2016 # jq, not shell
+MARKS='def marks: [.[] | select((.author_association // "") as $a | ["OWNER", "MEMBER", "COLLABORATOR"] | index($a))
+  | .created_at as $at | (.issue_url // "" | split("/") | last | tonumber? // null) as $on
+  | (.body // "" | split("\n") | map(rtrimstr("\r") | select(test("\\S"))) | last // "")
+  | scan("^<!-- factory:(\\{.*\\}) -->$") | .[0] | (try fromjson catch empty)
+  | select(type == "object") | . + {at: $at, on: $on}];'
+
+# --- Repo-wide --------------------------------------------------------------------------------
+gh api "repos/$repo" > "$tmp/repo.json" || broken "repo $repo not read (gh api failed)"
+rv=$(jq -r 'select(type == "object" and (.default_branch | type == "string"))
+  | @sh "private=\(if .visibility then .visibility == "private" else .private == true end) branch=\(.default_branch)"' "$tmp/repo.json" 2> /dev/null)
+[ -n "$rv" ] || broken "repo $repo not read: gh api printed no repository"
+private='' branch=''
+eval "${rv%"$cr"}"
+[ "$private" = true ] || off "$repo is not private; auto-ready serves private repos only until follow-up issues are marked (#177)"
+
+: > "$tmp/claude"
+if ! gh api -H 'Accept: application/vnd.github.raw' "repos/$repo/contents/CLAUDE.md?ref=$branch" > "$tmp/claude" 2> "$tmp/err"; then
+  grep -q 'HTTP 404' "$tmp/err" || broken "CLAUDE.md on $branch not read: $(tr '\n' ' ' < "$tmp/err")"
+  : > "$tmp/claude"
+fi
+# The lines that count, as lib/factory.sh defines them (sf-ship holds a PR that changes them).
+auto_ready_settings < "$tmp/claude" > "$tmp/optin"
+tries=$(grep -c . "$tmp/optin")
+exact=$(grep -Ec '^[[:space:]]*factory-auto-ready:[[:space:]]*true[[:space:]]*$' "$tmp/optin")
+case "$tries:$exact" in
+  1:1) ;;
+  0:*) off "CLAUDE.md on $branch has no factory-auto-ready line" ;;
+  1:0) off "the factory-auto-ready line in CLAUDE.md on $branch is not exactly 'factory-auto-ready: true'" ;;
+  *) off "CLAUDE.md on $branch has $tries factory-auto-ready lines, not one" ;;
+esac
+
+# REST, not `gh issue list`: it carries author_association and bodies, and never uses search.
+gh api "repos/$repo/issues?state=open&per_page=100" --paginate > "$tmp/open.raw" || broken "open issues not listed (gh api failed)"
+pages "$tmp/open.raw" > "$tmp/open.json" || broken "open issues not listed: gh api printed no JSON array"
+gh api "repos/$repo/issues/comments?per_page=100" --paginate > "$tmp/comments.raw" || broken "comments not listed (gh api failed)"
+pages "$tmp/comments.raw" > "$tmp/comments.json" || broken "comments not listed: gh api printed no JSON array"
+
+st=$(jq -r --slurpfile c "$tmp/comments.json" "$MARKS"'
+  [.[] | . + {l: [.labels[]?.name], pr: has("pull_request")}] as $open
+  | [$c[0] | marks | .[] | select(.kind == "auto-ready")] as $ar
+  | [$ar[] | .on, .issue | numbers] as $named
+  | [$open[] | select(.l | index("auto-ready-off")) | .number] as $kill
+  | [$open[] | select(.pr | not) | . as $i | select(.l | index("auto-readied") or ($named | index($i.number))) ] as $auto
+  | [$auto[] | select(.l | index("needs-shin")) | .number] as $stuck
+  | [$auto[] | select((.l | index("icebox") | not) and ((.l | index("auto-readied")) or (.l | index("ready")))) | .number] as $flight
+  | (now - 86400) as $since
+  | [$ar[] | select( ((try (.at | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch 0) > $since))] as $day
+  | @sh "kill=\($kill | map("#\(.)") | join(", ")) stuck=\($stuck | map("#\(.)") | join(", ")) flight=\($flight | length) flight_list=\($flight | map("#\(.)") | join(", ")) day=\($day | length)"' \
+  "$tmp/open.json" 2> /dev/null) || broken "open issues not read: unexpected shape"
+kill='' stuck='' flight=0 flight_list='' day=0
+eval "${st%"$cr"}"
+[ -z "$kill" ] || off "kill switch: $kill is labelled auto-ready-off"
+[ -z "$stuck" ] || off "auto-readied $stuck stopped as needs-shin; auto-ready stays off until the owner clears it"
+[ "$flight" -lt "$FLIGHT_CAP" ] || off "cap: $flight_list already auto-readied and in flight (at most $FLIGHT_CAP)"
+[ "$day" -lt "$DAY_CAP" ] || off "cap: $day issues auto-readied in the last 24 hours (at most $DAY_CAP)"
+
+if [ -z "$issue" ]; then
+  echo ON
+  exit 0
+fi
+
+# --- The issue --------------------------------------------------------------------------------
+jq -c --argjson n "$issue" '[.[] | select(.number == $n and (has("pull_request") | not))] | first // empty' "$tmp/open.json" > "$tmp/issue.json" \
+  || broken "open issues not read: unexpected shape"
+[ -s "$tmp/issue.json" ] || refuse "#$issue is not an open issue"
+
+# One jq reads every per-issue fact. deps: the same `Depends on` reading as sf-state.
+facts=$(jq -r '
+  def refs: [scan("(?<![A-Za-z0-9_./-])#([0-9]+)") | .[0] | tonumber];
+  def deps:
+    reduce ((.body // "") | gsub("\\*\\*"; "") | split("\n") | .[] | rtrimstr("\r")) as $l ({in: false, refs: []};
+      if ($l | test("^\\s*(#+\\s+)?depends on\\b"; "i")) then .in = true | .refs += ($l | refs)
+      elif .in and ($l | test("^\\s*$")) then .
+      elif .in and ($l | test("^\\s*(([-*+]|[0-9]+\\.)\\s+)?(\\[[ xX]\\]\\s+)?#[0-9]+")) then .refs += ($l | refs)
+      else .in = false end)
+    | .refs | unique;
+  # section(re): whether a heading matching re has a non-blank line before the next heading.
+  def section($re):
+    reduce ((.body // "") | split("\n") | .[] | rtrimstr("\r")) as $l ({in: false, text: false};
+      if ($l | test("^\\s{0,3}#{1,6}\\s")) then .in = ($l | test($re; "i"))
+      elif .in and ($l | test("\\S")) then .text = true
+      else . end)
+    | .text;
+  [.labels[]?.name] as $l
+  | [(.body // "") | scan("<!--\\s*factory:([\\s\\S]*?)-->") | .[0]
+      | (try fromjson catch {kind: "follow-up"}) | select(type != "object" or .kind == "follow-up")
+      | if type == "object" then (.parent // "?") else "?" end | tostring] as $parents
+  | @sh "held=\([$l[] | select(IN("ready", "needs-shin", "icebox", "epic", "consult-shin", "auto-readied", "auto-ready-off"))] | join(", ")) assoc=\(.author_association // "") parents=\($parents | join(" ")) followup=\($parents | length > 0) has_dw=\(section("^\\s{0,3}#{1,6}\\s+done when\\s*:?\\s*$")) has_open=\(section("^\\s{0,3}#{1,6}\\s+open\\b")) deps=\(deps | map(tostring) | join(" "))"' \
+  "$tmp/issue.json" 2> /dev/null) || broken "issue #$issue not read: unexpected shape"
+held='' assoc='' parents='' followup=false has_dw=false has_open=false deps=''
+eval "${facts%"$cr"}"
+
+[ -z "$held" ] || refuse "#$issue is labelled $held"
+[ "$assoc" = OWNER ] || refuse "#$issue was written by a ${assoc:-unknown} author, not the owner"
+if [ "$followup" = true ]; then
+  for p in $parents; do
+    is_number "$p" || refuse "#$issue is a station follow-up whose marker names no parent issue"
+    gh api "repos/$repo/issues/$p/timeline" --paginate > "$tmp/parent.raw" || broken "timeline of parent #$p not read (gh api failed)"
+    pages "$tmp/parent.raw" > "$tmp/parent.json" || broken "timeline of parent #$p not read: gh api printed no JSON array"
+    pv=$(jq -r "$MARKS"'
+      (([.[] | select(.event == "labeled" and .label.name == "auto-readied")] | length > 0)
+        or ([.[] | select(.event == "commented")] | marks | any(.[]; .kind == "auto-ready"))) as $auto
+      | any(.[]; .event == "labeled" and .label.name == "ready") as $readied
+      | if $auto then "auto" elif $readied then "owner" else "never" end' "$tmp/parent.json" 2> /dev/null) \
+      || broken "timeline of parent #$p not read: unexpected shape"
+    case "${pv%"$cr"}" in
+      owner) ;;
+      auto) refuse "#$issue is a follow-up of #$p, which was auto-readied; an auto-readied parent never qualifies its children" ;;
+      *) refuse "#$issue is a follow-up of #$p, which the owner never readied" ;;
+    esac
+  done
+fi
+
+if [ -n "$drafted" ]; then
+  [ "$has_dw" = false ] || refuse "#$issue already has a Done when; the factory does not draft another"
+elif [ "$has_dw" = false ]; then
+  refuse "#$issue has no ## Done when"
+fi
+if [ -n "$decided" ]; then
+  :
+elif [ "$has_open" = true ]; then
+  refuse "#$issue has open product calls (an ## Open section)"
+fi
+
+for d in $deps; do
+  open_dep=$(jq -r --argjson d "$d" 'any(.[]; .number == $d)' "$tmp/open.json") || broken "open issues not read: unexpected shape"
+  [ "${open_dep%"$cr"}" = false ] || refuse "#$issue depends on open #$d"
+  if ! gh api "repos/$repo/issues/$d" > "$tmp/dep.json" 2> "$tmp/err"; then
+    grep -q 'HTTP 404' "$tmp/err" && refuse "#$issue depends on #$d, which does not exist"
+    broken "#$d not read (gh api failed): $(tr '\n' ' ' < "$tmp/err")"
+  fi
+  ds=$(jq -r '.state // empty' "$tmp/dep.json" 2> /dev/null) || broken "#$d not read: unexpected shape"
+  [ "${ds%"$cr"}" = closed ] || refuse "#$issue depends on #$d, which is ${ds:-of unknown state}"
+done
+
+# Factory-made text: the factory may not decide anything that still waits for the owner (#129).
+if [ -n "$drafted$decided" ]; then
+  { jq -r '.title // "", .body // ""' "$tmp/issue.json"; [ -z "$drafted" ] || cat "$drafted"; [ -z "$decided" ] || cat "$decided"; } > "$tmp/text"
+  # In jq, not grep: `\b` and case folding behave the same on every platform.
+  hit=$(jq -Rsr '
+    [["spending or credentials", "credential|secret|password|api[ _-]?keys?|[_-]keys?\\b|\\bkeys?\\b|keypair|certificate|access[ _-]?tokens?|\\btokens?\\b|oauth|billing|invoice|payment|\\bpay\\b|stripe|\\bspend|\\bbuy|purchas|subscri|paid (plan|tier|service|api)|(hosting|paid|pro|premium|team|enterprise|upgrade[a-z ]{0,20}) plan|pricing|\\bcost(s|ing)?\\b|budget|quota|\\.env\\b"],
+     ["prod deploys", "\\bprod\\b|production|deploy|\\b(go|goes|going|went) live\\b|\\blive (site|server|environment|env|users|traffic)|release|customer[ -]facing|real users|launch|\\bship (it|to)\\b"],
+     ["deleting or migrating real data", "migrat|\\bdrop (table|column|database|index)|truncate|purge|wipe|erase|backfill|(delet|remov|clear|clean)[a-z]* [a-z_ ]{0,25}(data|records?|rows?|tables?|users?|accounts?|database|db|orders|history)|data (loss|deletion|removal)|live (database|db|data)"],
+     ["merge checks", "merge (checks?|gates?|rules?)|auto[ -]?merge|approv|without (a )?review|branch protection|required (checks?|reviews?)|gantry|factory-merge|codeowners|sf-ship|risky[ -]paths"],
+     ["weakening tests or CI", "(skip|disabl|remov|delet|drop|mute|silenc|ignor|quarantin)[a-z]* [a-z_ ]{0,15}(tests?|suites?|specs?|checks?|ci\\b|hooks?|lint|assertions?)|\\bxfail|\\.only\\(|weaken|relax|loosen|threshold|tolerance|coverage|flaky|allow(ed)?[ _-]+to[ _-]+fail|allow[_-]failure|continue[ _-]on[ _-]error|--no-verify|\\bci\\b|workflow|github actions|lefthook|husky|pre-commit|gitleaks"]] as $waits
+    | . as $t
+    | first($waits[] | .[0] as $what | .[1] as $re | ($t | match($re; "i").string) as $m | "\($what)|\($m)") // empty' "$tmp/text") \
+    || broken "issue text not scanned (jq failed)"
+  hit=${hit%"$cr"}
+  [ -z "$hit" ] || refuse "#$issue mentions ${hit%%|*} ('$(defuse "${hit#*|}")'), which waits for the owner"
+fi
+
+if [ "$cmd" = check ]; then
+  echo "ELIGIBLE #$issue"
+  exit 0
+fi
+
+# --- Ready it ---------------------------------------------------------------------------------
+# ensure_label <name> <color> <description>: GitHub refuses to add a label the repo lacks.
+ensure_label() {
+  gh api "repos/$repo/labels/$1" > /dev/null 2> "$tmp/err" && return 0
+  grep -q 'HTTP 404' "$tmp/err" || broken "label $1 not read: $(tr '\n' ' ' < "$tmp/err")"
+  gh label create "$1" -R "$repo" --color "$2" --description "$3" > /dev/null || broken "label $1 not created (gh label create failed)"
+}
+ensure_label auto-readied 5319e7 "Readied by the factory (#159); moderate and high risk merges wait for the owner"
+ensure_label auto-ready-off 000000 "Open on any issue: the factory readies nothing by itself"
+
+d_json=false
+[ -z "$drafted" ] || d_json=true
+c_json=false
+[ -z "$decided" ] || c_json=true
+# shellcheck disable=SC2016 # backticks in the comment are Markdown
+{
+  printf 'factory: readied #%s by itself: this repo opts in with `factory-auto-ready: true` (#159).' "$issue"
+  [ -z "$drafted" ] || printf ' The factory drafted the Done when.'
+  [ -z "$decided" ] || printf ' The factory decided the product calls under `## Decided`: review them later.'
+  printf ' At moderate or high risk the PR waits for you to merge it. To stop new auto-ready, label any open issue `auto-ready-off`.\n\n'
+  printf '<!-- factory:{"kind":"auto-ready","issue":%s,"drafted":%s,"decided":%s} -->\n' "$issue" "$d_json" "$c_json"
+} | gh issue comment "$issue" -R "$repo" --body-file - > /dev/null || broken "auto-ready marker not posted on #$issue (gh issue comment failed)"
+
+if [ -n "$drafted$decided" ]; then
+  {
+    jq -r '.body // ""' "$tmp/issue.json" | tr -d '\r'
+    if [ -n "$drafted" ]; then
+      printf '\n## Done when\n\n'
+      tr -d '\r' < "$drafted" | sed 's/<!--/\&lt;!--/g'
+    fi
+    if [ -n "$decided" ]; then
+      printf '\n## Decided\n\n_Decided by the factory under auto-ready (#159); for the owner to review later._\n\n'
+      tr -d '\r' < "$decided" | sed 's/<!--/\&lt;!--/g'
+    fi
+  } | gh issue edit "$issue" -R "$repo" --body-file - > /dev/null || broken "body of #$issue not edited (gh issue edit failed); not readied"
+fi
+
+gh issue edit "$issue" -R "$repo" --add-label auto-readied,ready > /dev/null || broken "labels of #$issue not added (gh issue edit failed)"
+echo "READIED #$issue"
