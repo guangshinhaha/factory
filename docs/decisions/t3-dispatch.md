@@ -70,6 +70,7 @@ dropped, because `gh` rewrites some escapes on read ([solution](../solutions/gh-
 | `task` | `run`, `task`, `title`, `deps` (ids), `spec` (the brief) | `orch_task_create` |
 | `dispatch` | `task`, `dispatch`, `agent`, `model`, `worktree` | `orch_worker_start` |
 | `redispatch` | `dispatch` (one more request for a missing thread) | `orch_inbox` |
+| `restop` | `dispatch` (one more stop for a thread that keeps a worktree in use; the 4th tells a person) | `orch_worktree_rm` (#168) |
 | `status` | `task`, `status` (`completed`, `failed` or `ready`), `result`? | `orch_task_complete`, `_fail`, `_ready` |
 | `result` | `dispatch`, `outcome` (`succeeded`, or anything else to fail), `body` | the foreman |
 | `triage-sent` | `untriaged`, `stale` (issue numbers; one comment per batch, on its first issue) | `sf-triage sent`, run by the foreman (#127) |
@@ -174,7 +175,8 @@ repo, and a `consult-shin` issue whose stations are still running, still give 3 
   without a word.
 - **Accepted costs.** A Run held on a usage limit has a failed task, so it is not live and the repo drops
   to 60 minutes: its restart can come up to an hour after the reset. A non-hold action that fails every
-  fire (say, a cleanup of a dirty worktree) keeps the repo at 3 minutes until someone fixes it.
+  fire (say, a cleanup of a dirty worktree) keeps the repo at 3 minutes until someone fixes it. So does a
+  cleanup kept waiting on a thread that won't stop (#168), after the factory has told a person.
 - Not here: a GitHub webhook trigger with a 60-minute backstop, for after T3 Connect is available.
 
 ## Completion wake (#164)
@@ -253,12 +255,23 @@ Decisions:
    no open PR on the branch) and `orch_worktree_rm`. `orch_worktree_rm` now also refuses while any thread of a
    dispatch on that worktree has a turn that is not over (running, waiting), or when there is no snapshot. An
    abandon fails the open tasks and asks for a stop in the same fire, so `sf-state` saw no agent while the thread
-   still ran, and the worktree was removed under it. The other refusals are unchanged: a dirty worktree or one
+   still ran, and the worktree was removed under it. That one stop may not land (the foreman skips a
+   `stop` with no thread, or `t3_thread_interrupt` fails), so while the worktree is in use `orch_worktree_rm`
+   asks for the stop again, each time counted by a `restop` marker posted first, 3 times at most (a stop
+   already in the fire's requests is not counted). Then one more `restop` marker tells a person on the issue
+   to stop the thread, and later fires ask nothing. In use is exit 3, which `sf-act` logs without failing. The
+   other refusals are unchanged: a dirty worktree or one
    with untracked files (`git status --porcelain`, and `git worktree remove` without `--force`), another repo's
    checkout, and an unreadable one. A branch is deleted only with `git branch -d`, so commits that are on no
    other branch stay on it. A detached worktree never matches a factory branch name, so it is never removed.
    A stopped (parked) Run keeps its worktree for triage.
-3. **Not here.** The build output of a parked or between-stations Run (#173): each option needs a design call.
+3. **Accepted limits.** A dispatch on the worktree whose thread the snapshot doesn't hold counts as not using
+   it: refusing would also block the cleanup of a dispatch whose thread never started. Git's refusal of a dirty
+   worktree and `git branch -d` still bound the loss. Settling trusts any thread an agent made whose title
+   carries a station tag; a settle can be undone. Two more are filed in #178: a result marker that doesn't
+   parse counts as posted, so its thread is settled; and `git worktree remove` deletes git-ignored files
+   (`.env`) in a clean worktree, which predates this.
+4. **Not here.** The build output of a parked or between-stations Run (#173): each option needs a design call.
    The T3 worktrees of threads an owner's session starts with worktree isolation (#174): they are not factory
    records, and finding them costs one `t3_thread_read` per thread. The foreman never removes a T3 worktree.
 
