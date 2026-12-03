@@ -435,7 +435,10 @@ orch_worktree_create() {
 
 # orch_worktree_rm <worktree>: write a cleanup request naming the threads that worked there (first,
 # so a crash after the removal can't lose it), then remove the worktree (git refuses a dirty one)
-# and its branch when merged. A path git no longer has is pruned.
+# and its branch when merged. A path git no longer has is pruned. Refused, with nothing written or
+# removed, while a thread of a dispatch on that worktree has a turn that is not over (running,
+# waiting, ...), or when there is no thread snapshot (#168): an abandoned Run's tasks are failed
+# before its threads stop.
 orch_worktree_rm() {
   [ -n "${FACTORY_T3_REQUESTS:-}" ] || { echo "orch-t3: FACTORY_T3_REQUESTS is not set: no request file for the foreman" >&2; return 1; }
   t3_records || return 1
@@ -443,6 +446,10 @@ orch_worktree_rm() {
   _wr_b=${_wr_b#refs/heads/}
   _wr_req=$(t3_jq -r --arg w "$1" --arg b "$_wr_b" --arg repo "$repo" "$T3_DEFS"'fold | . as $s
     | [.disp | to_entries[] | select(.value.worktree == $w) | .key] as $ds
+    | if $snap != "yes" then error("orch-t3:no thread snapshot, so the threads that use it are unknown") else . end
+    | ([$ds[] | . as $d | thread($d) | select(. != null and (.status as $st | TERMINAL | index($st) | not)) | "\(.id) (\(.status))"]
+       | first) as $busy
+    | if $busy then error("orch-t3:thread \($busy) still uses it") else . end
     | {cleanup: {repo: $repo, issue: ([$s.tasks[] | select(.dispatch as $d | $ds | index($d)) | .issue] | first // null),
         worktree: $w, branch: (if $b == "" then null else $b end),
         threads: [$ds[] | {dispatch: ., thread: (if $snap == "yes" then thread(.).id // null else null end)}]}} | tojson') \

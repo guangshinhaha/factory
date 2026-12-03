@@ -438,6 +438,20 @@ test_worktree_rm_writes_the_cleanup_request_before_removing_the_worktree() {
   assert_contains "$(requests_of cleanup)" "\"dispatch\":\"$d\""
 }
 
+test_worktree_rm_without_a_thread_snapshot_writes_nothing_and_removes_nothing() {
+  in_process
+  run_with_intake
+  orch_worker_start "$it" claude sonnet "path:$TEST_TMP/wt" "$run" > /dev/null
+  git -C "$TEST_TMP/app" worktree add -q -b app-7 "$TEST_TMP/wt" HEAD
+  next_process
+  : > "$REQUESTS"
+  rm -f "$THREADS"
+  if orch_worktree_rm "$TEST_TMP/wt" > /dev/null 2> "$TEST_TMP/err"; then fail "removed without a snapshot"; fi
+  assert_contains "$(cat "$TEST_TMP/err")" "no thread snapshot" "stderr"
+  assert_eq "" "$(requests_of cleanup)" "cleanup request"
+  [ -d "$TEST_TMP/wt" ] || fail "worktree removed without a snapshot"
+}
+
 # cut_title <title>: as T3 saves a long one: 72 characters, the last 3 of them dots.
 cut_title() { printf '%s' "$1" | jq -Rr 'if length > 72 then .[:69] + "..." else . end' | tr -d '\r'; }
 # titled_thread <id> <title> <status>: the only thread of the snapshot.
