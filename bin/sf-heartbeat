@@ -9,11 +9,16 @@
 # Reads $FACTORY_STATE_SUMMARY (sf-state's summary: live, checks, acts), $FACTORY_T3_THREADS (the
 # snapshot) and $FACTORY_T3_REQUESTS (this fire's requests; absent when there are none).
 #
-# Fast, every 180000 ms (3 min), when any of these holds; slow, every 3600000 ms (60 min), otherwise:
-#   a live Run (live), a factory PR with a pending check (checks), an action other than hold (acts;
-#   sf-state leaves out a Run waiting only on the owner's consult-shin label, and its ship action),
-#   a station thread whose turn is not over (a `[t3.<n>....]` tag, status not terminal), or a dispatch
-#   request this fire. Only ever those two values, so a fire that dies leaves one that fires again.
+# In flight: a live Run (live), a factory PR with a pending check (checks), an action other than hold
+# (acts; sf-state leaves out a Run waiting only on the owner's consult-shin label, and its ship action),
+# a station thread whose turn is not over (a `[t3.<n>....]` tag, status not terminal), a dispatch
+# request this fire.
+#   Fast, every 180000 ms (3 min): a PR waiting on checks, an action beyond this
+#     fire's dispatches, or a live Run with no station running.
+#   Wait, every 600000 ms (10 min): otherwise, with a station thread running or a dispatch this fire.
+#     The station's completion wakes the foreman (#164), so the timer is only its backstop (#167).
+#   Slow, every 3600000 ms (60 min): nothing in flight.
+# Only ever those three values, so a fire that dies leaves one that fires again.
 # A changed interval is a schedule request (orch_schedule_set) whose prompt is stdin with its last
 # line rewritten to the new interval; the foreman makes it one schedule_task call.
 #
@@ -35,6 +40,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 need_jq
 
 FAST=180000
+WAIT=600000
 SLOW=3600000
 
 [ $# -eq 0 ] || usage_error "usage: sf-heartbeat < prompt"
@@ -79,27 +85,38 @@ case $body in
     ;;
 esac
 
-# What is in flight, as `<count> <what>` lines; none means slow.
-jq_lf -r 'if type == "object" and all(.live, .checks, .acts; type == "number") then
-    (select(.live > 0) | "\(.live) live Run(s)"), (select(.checks > 0) | "\(.checks) PR(s) waiting on checks"),
-    (select(.acts > 0) | "\(.acts) action(s) to act on")
-  else error("shape") end' "$summary" > "$tmp/why" 2> /dev/null \
+# What is in flight: counts, then the reasons as `<count> <what>` lines.
+jq_lf -r 'if type == "object" and all(.live, .checks, .acts; type == "number") then "\(.live) \(.checks) \(.acts)"
+  else error("shape") end' "$summary" > "$tmp/counts" 2> /dev/null \
   || die "sf-state summary not read: $summary; the schedule stays at $now ms"
-jq_lf -r '["completed","idle","interrupted","failed","cancelled","rolled_back"] as $over
+read -r live checks acts < "$tmp/counts"
+running=$(jq_lf -r '["completed","idle","interrupted","failed","cancelled","rolled_back"] as $over
   | if type == "object" and (.threads | type) == "array" then
       [.threads[] | objects | select((.title | type) == "string" and (.title | test("^\\[t3\\.[0-9]+\\.[^][ ]+\\]") or test("\\[t3\\.[0-9]+\\.[^][ ]+\\]$"))
-        and (.status as $s | $over | index($s) | not))] | length | select(. > 0) | "\(.) station thread(s) running"
-    else error("shape") end' "$threads" >> "$tmp/why" 2> /dev/null \
+        and (.status as $s | $over | index($s) | not))] | length
+    else error("shape") end' "$threads" 2> /dev/null) \
   || die "thread snapshot not read: $threads; the schedule stays at $now ms"
+dispatches=0
 if [ -n "${FACTORY_T3_REQUESTS:-}" ] && [ -f "$FACTORY_T3_REQUESTS" ]; then
-  jq_lf -rs '[.[] | objects | select(has("dispatch"))] | length | select(. > 0) | "\(.) dispatch(es) this fire"' \
-    "$FACTORY_T3_REQUESTS" >> "$tmp/why" 2> /dev/null \
+  dispatches=$(jq_lf -rs '[.[] | objects | select(has("dispatch"))] | length' "$FACTORY_T3_REQUESTS" 2> /dev/null) \
     || die "requests not read: $FACTORY_T3_REQUESTS; the schedule stays at $now ms"
 fi
 
 why=
-while IFS= read -r l; do why=${why:+$why, }$l; done < "$tmp/why"
-if [ -n "$why" ]; then want=$FAST; else want=$SLOW why="nothing in flight"; fi
+add() { [ "$1" -le 0 ] || why=${why:+$why, }$1' '$2; }
+add "$live" "live Run(s)"
+add "$checks" "PR(s) waiting on checks"
+add "$acts" "action(s) to act on"
+add "$running" "station thread(s) running"
+add "$dispatches" "dispatch(es) this fire"
+# A station that finishes wakes the foreman (#164), so while stations are the only thing in flight the
+# timer is a backstop and waits longer (#167). Anything a completion does not announce keeps the fast
+# interval: a check that may turn green, an action beyond this fire's dispatches, or a live Run with no
+# station running.
+if [ "$checks" -gt 0 ] || [ "$acts" -gt "$dispatches" ]; then want=$FAST
+elif [ "$running" -gt 0 ] || [ "$dispatches" -gt 0 ]; then want=$WAIT
+elif [ "$live" -gt 0 ]; then want=$FAST
+else want=$SLOW why="nothing in flight"; fi
 
 if [ "$want" = "$now" ]; then
   echo "heartbeat: every $want ms, unchanged ($why)"
