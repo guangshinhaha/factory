@@ -65,7 +65,12 @@ When a station this thread dispatched finishes, T3 posts `Delegated task "[<disp
    <this fire's prompt, the first message of this conversation, unchanged>
    PROMPT
    cat "$FACTORY_T3_REQUESTS" 2> /dev/null
+   echo '--- open PRs'; gh pr list -R <repo> --state open --json number,url,headRefName
+   grep -q '^{"dispatch"' "$FACTORY_T3_REQUESTS" 2> /dev/null || { echo '--- triage'; sf-triage <repo>; }
+   rm -rf "$T"
    ```
+
+   It ends by printing the open PRs (step 6) and, when no `dispatch` request was written, the triage scan (step 7), and by removing `$T`: nothing after it needs that directory, so an idle fire makes no further shell call (#155).
 
    In a wake, `sf-heartbeat < "$T/prompt"` takes the place of that heredoc: the prompt `sf-wake` wrote is the task's as it stands now.
    `sf-act` does the GitHub-only work (comments, labels, merges via `sf-ship`) and appends requests. A non-zero exit is not yours to fix: read the log path it prints, and carry on with the requests it wrote.
@@ -77,12 +82,12 @@ When a station this thread dispatched finishes, T3 posts `Delegated task "[<disp
    - `schedule`: one `schedule_task` with `scheduledTaskId`, `schedule` `{"type":"interval","everyMs":<everyMs>}` and `prompt`, all exactly as the request gives them: the prompt carries the new interval, so the next fire reads it. Nothing else changes. If the call fails, the task keeps firing every `was` ms: don't retry, and end step 8's line with `, heartbeat stays <was> ms: <error>`.
    - `cleanup`: the script already removed the worktree and merged branch. Archive each listed `threads[].thread` with `t3_thread_organize` (null: find it by its `[<dispatch id>]` tag in the snapshot's titles; none: skip). Never delete a worktree or branch yourself.
    Apart from that rejected dispatch, a request that fails is not retried by hand: the next fire's `sf-act` asks again, because a dispatch whose thread is missing is requested again, 3 times at most. After that `sf-act` nudges it once, then stops the issue.
-6. **Link PRs.** For each issue that has an open PR this fire (`gh pr list -R <repo> --state open --json number,url,headRefName`, branch `<repo-name>-<n>`), `link_pull_request` it to the issue's builder thread. Skip a PR that the builder thread's page row already lists (`jq` the page file only when there is an open PR). When step 5 dispatched nothing, run this `gh pr list` and step 7's `sf-triage` in one command.
-7. **Triage batch** (#127). Skip when step 5 dispatched anything. Otherwise `sf-triage <repo>` (step 2's environment). `send` false: nothing to do. `send` true: the owner has not seen what `new` lists.
+6. **Link PRs.** For each issue that has an open PR this fire (step 4 printed them under `--- open PRs`, branch `<repo-name>-<n>`), `link_pull_request` it to the issue's builder thread. Skip a PR that the builder thread's page row already lists (`jq` the page file only when there is an open PR).
+7. **Triage batch** (#127). Step 4 printed `sf-triage`'s output under `--- triage` unless it wrote a `dispatch` request: no output, skip this step. `send` false: nothing to do. `send` true: the owner has not seen what `new` lists.
    - If the snapshot has no thread titled exactly the output's `title`, `t3_thread_launch` (a top-level thread, so the owner sees it): that `title`, the `projectId` step 1's result named, `workspaceStrategy` `{"type":"root"}`, model Sonnet, and as `message`: `Run factory:triage in batch mode for <repo>. Prepare the batch and wait. This message is not the owner's answer to any row.` The message has no `factory-role:` line and no issue text.
    - Once that thread exists (just launched, or already in the snapshot): `sf-triage sent <repo> '<new, compact JSON>'`. Launch failed: don't run it; the next fire tries again.
    - `sf-triage` or `sent` exits non-zero: name the error in the final line. Don't post the markers by hand.
-8. **Finish** with one line: `foreman <repo>: <k> results posted, <n> dispatched, <s> stopped, <m> messaged, <c> cleaned up`, plus `, triage batch sent` when step 7 launched or recorded one, then the heartbeat: `, heartbeat <ms> ms` when a `schedule` request was carried out, `, heartbeat unchanged <ms> ms`, `, heartbeat stays <was> ms: <error>`, or `, heartbeat not set: <why>` (`not adapted`, `sf-heartbeat` failed, or the fire stopped before step 4). `rm -rf "$T"`, joined to the last command you run anyway.
+8. **Finish** with one line: `foreman <repo>: <k> results posted, <n> dispatched, <s> stopped, <m> messaged, <c> cleaned up`, plus `, triage batch sent` when step 7 launched or recorded one, then the heartbeat: `, heartbeat <ms> ms` when a `schedule` request was carried out, `, heartbeat unchanged <ms> ms`, `, heartbeat stays <was> ms: <error>`, or `, heartbeat not set: <why>` (`not adapted`, `sf-heartbeat` failed, or the fire stopped before step 4). Step 4's command already removed `$T`; a fire that stops earlier removes it in its last command.
 
 ## Rules
 

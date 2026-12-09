@@ -89,3 +89,61 @@ skip_case() {
 }
 test_a_wake_for_a_disabled_task_stops_and_removes_its_temp_dir() { skip_case disabled; }
 test_a_wake_for_a_task_bound_elsewhere_stops_and_removes_its_temp_dir() { skip_case elsewhere; }
+
+# Step 4's command as written (#155): sf-act, sf-heartbeat, the requests, the open PRs, the triage scan
+# unless a dispatch was requested, and the temp dir's removal, so an idle fire needs no later shell call.
+# fire_block <request line or empty>: the block with stand-ins for sf-act, sf-heartbeat, sf-triage and gh.
+fire_block() {
+  world
+  mkdir -p "$TEST_TMP/fb"
+  cat > "$TEST_TMP/fb/sf-act" <<STUB
+#!/bin/sh
+echo "sf-act \$*" >> "\$FAKE_LOG"
+[ -z '$1' ] || printf '%s\n' '$1' >> "\$FACTORY_T3_REQUESTS"
+STUB
+  cat > "$TEST_TMP/fb/sf-heartbeat" <<'STUB'
+#!/bin/sh
+cat > /dev/null
+echo "heartbeat: every 3600000 ms, unchanged (nothing in flight)"
+STUB
+  cat > "$TEST_TMP/fb/sf-triage" <<'STUB'
+#!/bin/sh
+echo "sf-triage $*" >> "$FAKE_LOG"
+echo '{"send":false}'
+STUB
+  cat > "$TEST_TMP/fb/gh" <<'STUB'
+#!/bin/sh
+echo "gh $*" >> "$FAKE_LOG"
+echo '[]'
+STUB
+  chmod +x "$TEST_TMP/fb/sf-act" "$TEST_TMP/fb/sf-heartbeat" "$TEST_TMP/fb/sf-triage" "$TEST_TMP/fb/gh"
+  T=$(mktemp -d)
+  step2_block 3 | FPROMPT=$FPROMPT awk -v repo="$REPO" '
+    /^<this fire.s prompt/ { print ENVIRON["FPROMPT"]; next } { gsub(/<repo>/, repo); print }' > "$TEST_TMP/block.sh"
+  [ -s "$TEST_TMP/block.sh" ] || fail "no step 4 block in the foreman skill"
+  st=0
+  env T="$T" PATH="$TEST_TMP/fb:$PATH" sh "$TEST_TMP/block.sh" > "$TEST_TMP/block.out" 2> "$TEST_TMP/block.err" || st=$?
+  out=$(tr -d '\r' < "$TEST_TMP/block.out")
+  assert_status0 "$st" "step 4 block" "$TEST_TMP/block.err"
+}
+
+test_an_idle_fires_step_4_command_prints_the_prs_and_the_triage_scan_and_removes_the_temp_dir() {
+  fire_block ''
+  assert_contains "$out" "heartbeat: every 3600000 ms, unchanged"
+  assert_contains "$out" '--- open PRs'
+  assert_contains "$out" '--- triage'
+  assert_contains "$out" '{"send":false}'
+  assert_called "sf-act --repo $REPO"
+  assert_called "gh pr list -R $REPO --state open --json number,url,headRefName"
+  assert_called "sf-triage $REPO"
+  [ ! -e "$T" ] || fail "$T was not removed"
+}
+
+test_a_fire_that_requests_a_dispatch_skips_the_triage_scan_but_still_prints_its_requests() {
+  fire_block '{"dispatch":{"id":"t3.7.1.1.d1"}}'
+  assert_contains "$out" '{"dispatch":{"id":"t3.7.1.1.d1"}}'
+  assert_contains "$out" '--- open PRs'
+  case $out in *"--- triage"*) fail "triage ran in a fire that dispatched" ;; esac
+  assert_not_called "sf-triage $REPO"
+  [ ! -e "$T" ] || fail "$T was not removed"
+}
