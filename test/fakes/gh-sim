@@ -38,6 +38,14 @@ case "${1:-} ${2:-}" in
     jq -cs '(length / 2 | floor) as $h | .[0:$h], .[$h:]' "$store"
     exit 0
     ;;
+  "api repos/"*"/issues/"[0-9]*"/comments"*)
+    # One issue's comments, in order, as one page.
+    [ -z "${FAKE_LOG:-}" ] || printf '%s\n' "gh $*" >> "$FAKE_LOG"
+    n=${2#repos/*/issues/}
+    n=${n%%/*}
+    jq -cs --arg n "$n" '[.[] | select(.issue_url | endswith("/issues/" + $n))]' "$store"
+    exit 0
+    ;;
 esac
 set -- gh "$@"
 # shellcheck source=test/fakes/fake-cli
