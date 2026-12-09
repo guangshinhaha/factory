@@ -117,7 +117,7 @@ neither counted nor escalated.
 {"stop":{"dispatch":D,"thread":TH|null,"title_prefix":"[D]"}}
 {"send":{"dispatch":D,"thread":TH|null,"title_prefix":"[D]","subject":S,"body":B}}
 {"cleanup":{"repo":R,"issue":N,"worktree":"<dir>","branch":"<name>-<n>","threads":[{"dispatch":D,"thread":TH|null}]}}
-{"schedule":{"scheduledTaskId":ID,"everyMs":180000|3600000,"was":MS,"prompt":"<the prompt, its last line naming everyMs>"}}
+{"schedule":{"scheduledTaskId":ID,"everyMs":180000|600000|3600000,"was":MS,"prompt":"<the prompt, its last line naming everyMs>"}}
 ```
 
 - The foreman must give the thread the request's `title`, because that is how the snapshot finds it.
@@ -138,7 +138,8 @@ made a finished station wait up to 15 minutes for its next step. So each fire se
 
 | State | `everyMs` |
 |---|---|
-| A live Run, a station thread running, a factory PR waiting on checks, an action other than `hold`, or a dispatch this fire | 180000 (3 min) |
+| A factory PR waiting on checks, an action beyond this fire's dispatches, or a live Run with no station thread running | 180000 (3 min) |
+| Otherwise, with a station thread running or a dispatch this fire (#167) | 600000 (10 min) |
 | None of those | 3600000 (60 min) |
 
 Work that waits only on the owner is not in flight: a live Run whose issue is labelled `consult-shin`
@@ -172,6 +173,12 @@ repo, and a `consult-shin` issue whose stations are still running, still give 3 
   The prompt is written back as the task's next one, so `sf-heartbeat` refuses one whose text before the
   id line doesn't name `factory:foreman`: a prompt cut to its last line would otherwise stop the factory
   without a word.
+- **Why 10 minutes while stations run (#167).** A station's completion wakes the foreman (#164), so while stations
+  are all that is in flight the timer only backstops a station that dies without a notification. On one repo, one
+  day, 28 of 77 fires at 3 minutes were no-ops, mostly while one 5 to 15 minute station ran; a full fire costs
+  about 0.6 to 1.1M tokens (#155). At 10 minutes a station of that length meets at most one no-op timer fire, and a
+  dead station waits at most 10 minutes. A pending check, which no wake announces, and any other action stay at
+  3 minutes. The wake's own cost was not measured on a live Run; the choice rests on the figures above.
 - **Accepted costs.** A Run held on a usage limit has a failed task, so it is not live and the repo drops
   to 60 minutes: its restart can come up to an hour after the reset. A non-hold action that fails every
   fire (say, a cleanup of a dirty worktree) keeps the repo at 3 minutes until someone fixes it.

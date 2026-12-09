@@ -21,6 +21,8 @@ world() {
   threads
   accepts 180000 3600000
   accepts 3600000 180000
+  accepts 600000 3600000
+  accepts 600000 180000
 }
 # summary <live> <checks> <acts>: what sf-state wrote.
 summary() { printf '{"free":2,"starts":0,"live":%s,"checks":%s,"acts":%s}\n' "$1" "$2" "$3" > "$FACTORY_STATE_SUMMARY"; }
@@ -59,16 +61,13 @@ test_an_idle_repo_sets_60_minutes() {
   assert_contains "$(fake_stdin)" "scheduled task $ID, every 3600000 ms"
 }
 
-test_each_thing_in_flight_sets_3_minutes() {
-  for case in checks acts thread oldthread dispatch; do
+test_a_pending_check_or_an_unfinished_action_sets_3_minutes() {
+  for case in checks acts; do
     (
       world
       case $case in
-        checks) summary 0 1 0 ;;
-        acts) summary 0 0 2 ;;
-        thread) threads "[t3.7.20261201000000.1.d1] acme/app#7 build:running" ;;
-        oldthread) threads "acme/app#7 review [t3.7.20261201000000.2.d1]:starting" ;;
-        dispatch) printf '%s\n' '{"dispatch":{"id":"t3.7.20261201000000.1.d1","title":"[t3.7.20261201000000.1.d1] acme/app#7 build"}}' > "$FACTORY_T3_REQUESTS" ;;
+        checks) summary 0 1 0; threads "[t3.7.20261201000000.1.d1] acme/app#7 build:running" ;;
+        acts) summary 0 0 2; threads "[t3.7.20261201000000.1.d1] acme/app#7 build:running" ;;
       esac
       out=$(beat 3600000 | tr -d '\r') || fail "$case: exit $?"
       assert_contains "$out" "heartbeat: every 180000 ms, was 3600000 (" "$case"
@@ -77,11 +76,59 @@ test_each_thing_in_flight_sets_3_minutes() {
   done
 }
 
+# A station that finishes wakes the foreman (#164), so while stations are all that is in flight the
+# timer is a backstop: 10 minutes (#167).
+test_a_running_station_or_a_dispatch_this_fire_sets_10_minutes() {
+  for case in thread oldthread dispatch liverun; do
+    (
+      world
+      case $case in
+        thread) summary 1 0 0; threads "[t3.7.20261201000000.1.d1] acme/app#7 build:running" ;;
+        oldthread) summary 1 0 0; threads "acme/app#7 review [t3.7.20261201000000.2.d1]:starting" ;;
+        dispatch)
+          summary 1 0 1
+          printf '%s\n' '{"dispatch":{"id":"t3.7.20261201000000.1.d1","title":"[t3.7.20261201000000.1.d1] acme/app#7 build"}}' > "$FACTORY_T3_REQUESTS"
+          ;;
+        liverun) summary 1 0 0; threads "[t3.7.20261201000000.1.d1] acme/app#7 build:running"; accepts 600000 180000 ;;
+      esac
+      from=3600000
+      [ "$case" != liverun ] || from=180000
+      out=$(beat "$from" | tr -d '\r') || fail "$case: exit $?"
+      assert_contains "$out" "heartbeat: every 600000 ms, was $from (" "$case"
+      assert_called "orch schedule-set $ID 600000 $from -"
+    ) || exit 1
+  done
+}
+
+# Something a completion does not announce keeps 3 minutes: a live Run with no station running, an
+# action beyond the fire's dispatches, a pending check beside a running station.
+test_what_no_completion_announces_stays_at_3_minutes() {
+  world
+  summary 1 0 0
+  threads "[t3.7.20261201000000.1.d1] acme/app#7 build:completed"
+  out=$(beat 180000 | tr -d '\r') || fail "exit $?"
+  assert_eq "heartbeat: every 180000 ms, unchanged (1 live Run(s))" "$out" "live Run, no station running"
+  summary 1 0 2
+  threads "[t3.7.20261201000000.1.d1] acme/app#7 build:running"
+  printf '%s\n' '{"dispatch":{"id":"t3.7.20261201000000.2.d1","title":"[t3.7.20261201000000.2.d1] acme/app#8 build"}}' > "$FACTORY_T3_REQUESTS"
+  out=$(beat 180000 | tr -d '\r') || fail "exit $?"
+  assert_contains "$out" "heartbeat: every 180000 ms, unchanged (" "two actions, one dispatch"
+  summary 1 1 0
+  rm -f "$FACTORY_T3_REQUESTS"
+  out=$(beat 180000 | tr -d '\r') || fail "exit $?"
+  assert_contains "$out" "heartbeat: every 180000 ms, unchanged (" "pending check beside a running station"
+  assert_eq 0 "$(count_calls "orch schedule-set")" "schedule requests"
+}
+
 test_an_unchanged_interval_makes_no_call() {
   world
   summary 1 0 0
   out=$(beat 180000 | tr -d '\r') || fail "exit $?"
   assert_eq "heartbeat: every 180000 ms, unchanged (1 live Run(s))" "$out" "busy"
+  threads "[t3.7.20261201000000.1.d1] acme/app#7 build:running"
+  out=$(beat 600000 | tr -d '\r') || fail "exit $?"
+  assert_eq "heartbeat: every 600000 ms, unchanged (1 live Run(s), 1 station thread(s) running)" "$out" "waiting on a station"
+  threads
   summary 0 0 0
   out=$(beat 3600000 | tr -d '\r') || fail "exit $?"
   assert_eq "heartbeat: every 3600000 ms, unchanged (nothing in flight)" "$out" "idle"
