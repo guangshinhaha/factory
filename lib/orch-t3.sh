@@ -49,7 +49,7 @@ def fold: reduce .[] as $r ({runs: [], tasks: {}, disp: {}, results: {}};
       else .tasks[$m.task] |= (.status = "dispatched" | .dispatch = $m.dispatch)
         | .disp[$m.dispatch] = {task: $m.task, agent: $m.agent, model: $m.model, worktree: $m.worktree, at: $r.at, again: 0} end
     elif $m.kind == "redispatch" then
-      if .disp[$m.dispatch] == null or .tasks[.disp[$m.dispatch].task].issue != $r.issue then . else .disp[$m.dispatch].again += 1 end
+      if .disp[$m.dispatch] == null or .tasks[.disp[$m.dispatch].task].issue != $r.issue then . else .disp[$m.dispatch] |= (.again += 1 | .last = $r.at) end
     elif $m.kind == "result" then
       $m.dispatch as $d | (if $m.outcome == "succeeded" then "succeeded" else "failed" end) as $o
       | if .disp[$d] == null or .tasks[.disp[$d].task].issue != $r.issue or .results[$d] != null then .
@@ -60,7 +60,8 @@ def fold: reduce .[] as $r ({runs: [], tasks: {}, disp: {}, results: {}};
               | .result = ({provenance: "worker", outcome: $o, body: ($m.body // "" | tostring)} | tojson))
             else . end end
     elif $m.kind == "status" then
-      if .tasks[$m.task] == null or .tasks[$m.task].issue != $r.issue or (["completed","failed","ready"] | index($m.status)) == null then .
+      if .tasks[$m.task] == null or .tasks[$m.task].issue != $r.issue or (["completed","failed","ready"] | index($m.status)) == null
+        or ($m.status == "ready" and $m.after != null and .tasks[$m.task].dispatch != $m.after) then .
       else .tasks[$m.task] |= (.status = $m.status | if ($m.result // "") != "" then .result = $m.result else . end) end
     else . end
   | promote);
@@ -77,6 +78,7 @@ def thread($d): "[\($d)]" as $tag
 # JSON (#141): a marker holds no colour codes or other control characters. gh also rewrites the plain
 # text \u001c into something that does not parse, so a backslash before a u is written \u005c.
 def plain: gsub("\u001b\\[[0-?]*[ -/]*[@-~]"; "") | gsub("[\u0001-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]|\u0000"; "");
+def epoch: sub("\\.[0-9]+"; "") | sub("[+-]00:?00$"; "Z") | fromdateiso8601;
 def title($repo; $k; $d): "[\($d)] \($repo)#\($k.issue) \($k.title)";
 def marker: walk(if type == "string" then plain else . end) | tojson | gsub("\\\\\\\\u"; "\\u005cu") | gsub(">"; "\\u003e");
 '
@@ -155,18 +157,22 @@ t3_post() {
   printf '{"issue":%s,"at":"%s","m":%s}\n' "$1" "$(t3_now)" "$3" >> "$FACTORY_T3_CACHE"
 }
 
-# t3_first_dispatcher <issue> <dispatch>: the `by` of the first trusted dispatch marker for the dispatch
-# on the issue, read fresh from GitHub (not the cache).
-t3_first_dispatcher() {
+# t3_new_by: a claim value for one marker this process is about to post.
+t3_new_by() { printf '%s.%s.%s\n' "$(date +%s)" "$$" "$(od -An -N4 -tu4 /dev/urandom 2> /dev/null | tr -d ' \r\n')"; }
+
+# t3_marker_by <issue> <kind> <dispatch> <index>: the `by` of the <index>th (from 0) trusted marker of that
+# kind for the dispatch on the issue, in comment order, read fresh from GitHub (not the cache). A fire
+# won the claim when this is the `by` it posted (#183).
+t3_marker_by() {
   gh api "repos/$repo/issues/$1/comments?per_page=100" --paginate > "$FACTORY_T3_CACHE.first" 2> /dev/null \
-    || { echo "orch-t3: comments of #$1 not read to confirm dispatch $2 (gh api failed)" >&2; return 1; }
-  jq -rs --arg d "$2" --argjson trusted "$t3_trusted" '
+    || { echo "orch-t3: comments of #$1 not read to confirm $2 of $3 (gh api failed)" >&2; return 1; }
+  jq -rs --arg k "$2" --arg d "$3" --argjson i "$4" --argjson trusted "$t3_trusted" '
     (if all(.[]; type == "array") then add // [] else [] end)
     | [.[] | select(type == "object" and ((.author_association // "") as $a | $trusted | index($a)) != null)
       | (.body // "" | split("\n") | map(rtrimstr("\r") | select(test("\\S"))) | last // "")
       | capture("^<!-- factory:(?<j>\\{.*\\}) -->$").j | try fromjson catch empty
-      | select(type == "object" and .kind == "dispatch" and .dispatch == $d)] | first | .by // ""' "$FACTORY_T3_CACHE.first" \
-    || { echo "orch-t3: comments of #$1 not read to confirm dispatch $2 (no comment arrays)" >&2; return 1; }
+      | select(type == "object" and .kind == $k and .dispatch == $d)] | .[$i] | .by // ""' "$FACTORY_T3_CACHE.first" \
+    || { echo "orch-t3: comments of #$1 not read to confirm $2 of $3 (no comment arrays)" >&2; return 1; }
 }
 
 # t3_request <json line>: append the request for the foreman, once per request file.
@@ -250,7 +256,9 @@ t3_status() {
   t3_records || return 1
   _ts_out=$(t3_jq -r --arg t "$1" --arg s "$2" --arg res "${3:-}" "$T3_DEFS"'fold
     | (.tasks[$t] // error("orch-t3:task not found: \($t)")) as $k
-    | $k.issue, $k.title, ({kind: "status", task: $t, status: $s} + (if $res != "" then {result: $res} else {} end) | marker)') \
+    | $k.issue, $k.title, ({kind: "status", task: $t, status: $s}
+        + (if $res != "" then {result: $res} else {} end)
+        + (if $s == "ready" and $k.dispatch != null then {after: $k.dispatch} else {} end) | marker)') \
     || { echo "orch-t3: task $1 not set $2: $(t3_why)" >&2; return 1; }
   {
     IFS= read -r _ts_n
@@ -282,7 +290,7 @@ orch_worker_start() {
   [ -n "${FACTORY_T3_REQUESTS:-}" ] || { echo "orch-t3: FACTORY_T3_REQUESTS is not set: no request file for the foreman" >&2; return 1; }
   t3_records || return 1
   # by: this process's claim on the dispatch, read back after the marker is posted (#183).
-  _ws_by=$(date +%s).$$.$(od -An -N4 -tu4 /dev/urandom 2> /dev/null | tr -d ' \r\n')
+  _ws_by=$(t3_new_by)
   _ws_out=$(t3_jq -r --arg t "$1" --arg a "$2" --arg m "$3" --arg w "${4#path:}" --arg repo "$repo" --arg by "$_ws_by" "$T3_DEFS"'fold
     | . as $s | ($s.tasks[$t] // error("orch-t3:task not found: \($t)")) as $k
     | (if $k.status == "dispatched" then {new: false, d: $k.dispatch} + ($s.disp[$k.dispatch] | {agent, model, worktree})
@@ -308,7 +316,7 @@ EOF
     t3_post "${_ws_n%"$t3_cr"}" "factory: ${_ws_title%"$t3_cr"} dispatched to a T3 thread ($_ws_d)." "${_ws_m%"$t3_cr"}" || return 1
     # Another fire that read the task as ready may have posted the same dispatch first: only the first
     # marker for a dispatch id wins, so only one fire writes its request.
-    _ws_first=$(t3_first_dispatcher "${_ws_n%"$t3_cr"}" "$_ws_d") || return 1
+    _ws_first=$(t3_marker_by "${_ws_n%"$t3_cr"}" dispatch "$_ws_d" 0) || return 1
     if [ "$_ws_first" != "$_ws_by" ]; then
       echo "orch-t3: dispatch $_ws_d was taken by another fire; not requested again" >&2
       return 1
@@ -369,8 +377,8 @@ orch_worker_send() { t3_worker_request "$1" send "$3" "$4"; }
 # is the thread's updatedAt. A dispatched task whose thread the snapshot lacks gets its dispatch
 # request again, so a start lost in a crash converges: at most T3_REDISPATCHES times, each counted by
 # a redispatch marker posted before the request, then it is escalated (at now), so a thread that is
-# never matched ends in a stop, not in new workers without end (#151). A dispatch younger than
-# T3_LOST_GRACE seconds is neither asked for again nor escalated (#183). A request already in this
+# never matched ends in a stop, not in new workers without end (#151). A dispatch whose marker, or
+# last redispatch marker, is younger than FACTORY_T3_LOST_GRACE seconds is neither asked for again nor escalated (#183). A request already in this
 # fire's file is neither counted nor escalated: a fire reads the inbox more than once. Without
 # FACTORY_T3_REQUESTS nothing is posted or requested.
 T3_REDISPATCHES=3
@@ -385,14 +393,15 @@ orch_inbox() {
   if [ -n "${FACTORY_T3_REQUESTS:-}" ] && [ -f "$FACTORY_T3_REQUESTS" ]; then
     cat "$FACTORY_T3_REQUESTS" > "$FACTORY_T3_CACHE.req" || { echo "orch-t3: inbox of Run $1 not read: $FACTORY_T3_REQUESTS not read" >&2; return 1; }
   fi
-  _ib=$(t3_jq -r --arg r "$1" --arg repo "$repo" --arg now "$(t3_now)" --rawfile req "$FACTORY_T3_CACHE.req" \
+  _ib_by=$(t3_new_by)
+  _ib=$(t3_jq -r --arg r "$1" --arg repo "$repo" --arg now "$(t3_now)" --arg by "$_ib_by" --rawfile req "$FACTORY_T3_CACHE.req" \
     --argjson max "$T3_REDISPATCHES" --argjson grace "${FACTORY_T3_LOST_GRACE:-300}" "$T3_DEFS"'fold | . as $s
     | [$req | split("\n")[] | (fromjson? | .dispatch.id? // empty)] as $asked
     | [.tasks[] | select(.run == $r and .status == "dispatched" and .dispatch != null and $s.results[.dispatch] == null)
         | . as $k | {k: $k, th: thread($k.dispatch)}] as $open
     | [$open[] | select(.th == null) | .k
         | select(.dispatch as $d | $asked | index($d) == null)
-        | select(($now | fromdateiso8601) - ($s.disp[.dispatch].at | fromdateiso8601) >= $grace)] as $lost
+        | select(($now | epoch) - (($s.disp[.dispatch].last // $s.disp[.dispatch].at) | epoch) >= $grace)] as $lost
     | def stopped($k; $at): {type: "escalation", subject: "Worker stopped without reporting",
           payload: ({taskId: $k.id, dispatchId: $k.dispatch} | tojson), created_at: $at};
     threads as $_ | ({ok: true, result: {messages: ([$open[] | select(.th != null)
@@ -402,17 +411,26 @@ orch_inbox() {
         | stopped(.k; .th.updatedAt // $s.disp[.k.dispatch].at)]
       + [$lost[] | select($s.disp[.dispatch].again >= $max) | stopped(.; $now)])}} | tojson),
       ($lost[] | . as $k | $s.disp[$k.dispatch] as $x | select($x.again < $max)
-        | $k.issue, ({kind: "redispatch", dispatch: $k.dispatch} | marker),
+        | $k.issue, ({kind: "redispatch", dispatch: $k.dispatch, by: $by} | marker),
           ({dispatch: {id: $k.dispatch, title: title($repo; $k; $k.dispatch), repo: $repo, issue: $k.issue, run: $k.run,
-            task: $k.id, station: ($k.title | split(" ")[0]), agent: $x.agent, model: $x.model, worktree: $x.worktree, brief: $k.spec}} | tojson))') \
+            task: $k.id, station: ($k.title | split(" ")[0]), agent: $x.agent, model: $x.model, worktree: $x.worktree, brief: $k.spec}} | tojson),
+          $x.again)') \
     || { t3_fail "inbox of Run $1 not read"; return 1; }
-  # The inbox, then three lines for each request to make again: issue, marker, request.
+  # The inbox, then four lines for each request to make again: issue, marker, request, redispatches so far.
   {
     IFS= read -r _ib_box
     while [ -n "${FACTORY_T3_REQUESTS:-}" ] && IFS= read -r _ib_n; do
       IFS= read -r _ib_m
       IFS= read -r _ib_req
-      t3_post "${_ib_n%"$t3_cr"}" "factory: no T3 thread found for a dispatched station; requesting it again." "${_ib_m%"$t3_cr"}" || return 1
+      IFS= read -r _ib_again
+      _ib_n=${_ib_n%"$t3_cr"} _ib_again=${_ib_again%"$t3_cr"}
+      t3_post "$_ib_n" "factory: no T3 thread found for a dispatched station; requesting it again." "${_ib_m%"$t3_cr"}" || return 1
+      # Two fires that both see the dispatch lost post one marker each: only the one whose marker is
+      # next in line (after the _ib_again before it) asks again (#183).
+      _ib_dispatch=${_ib_req#*\"id\":\"}
+      _ib_dispatch=${_ib_dispatch%%\"*}
+      _ib_first=$(t3_marker_by "$_ib_n" redispatch "$_ib_dispatch" "$_ib_again") || return 1
+      [ "$_ib_first" = "$_ib_by" ] || continue
       t3_request "${_ib_req%"$t3_cr"}" || return 1
     done
   } << EOF
