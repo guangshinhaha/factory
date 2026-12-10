@@ -23,9 +23,12 @@ usage_error() {
 run_bounded() {
   rb_s=$1
   shift
-  # An asynchronous command's stdin is /dev/null unless redirected, so a piped body needs <&0.
-  "$@" <&0 &
+  # An asynchronous command's stdin is /dev/null (dash applies that after an explicit `<&0`), so the
+  # caller's stdin goes through fd 3, which the fork inherits, for a piped body to arrive.
+  exec 3<&0
+  "$@" <&3 3<&- &
   rb_pid=$!
+  exec 3<&-
   # The watcher's own output is closed so the sleep it leaves behind never holds a caller's pipe open.
   { sleep "$rb_s" && kill "$rb_pid"; } > /dev/null 2>&1 &
   rb_watch=$!
