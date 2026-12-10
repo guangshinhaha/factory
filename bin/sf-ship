@@ -41,6 +41,8 @@
 #     head (gantry#134: a title/body edit can start a skipped run that hides required checks),
 #     wait again and retry the merge; refused again: stop with gh's refusal text. The run's
 #     attempt count on GitHub records the rerun, so it happens once per head across fires.
+#     A ci.yml run still going at the head (the real run behind a skipped draft run, #191) is
+#     pending in step 5 and makes a refusal a retry (exit 2), never a stop or a rerun.
 #
 #     Also when the PR reads clean but origin/<base> changed a file the PR changed since it forked
 #     (a clean merge can still duplicate content): same rebase, REREVIEW names the files (#76).
@@ -369,13 +371,16 @@ wait_mergeable() {
 
     # With nothing required, other checks can be green while CI is skipped (a draft run) or not
     # started, so ci.yml itself must have a successful run at this head.
+    # With checks required, a run of ci.yml still going is pending too: gh can list an earlier
+    # skipped draft run under the same check name and hide it (#191). Only a running run counts then.
     ci=proven
-    if [ "$none_required" = 1 ] && [ -z "$failed" ] && ci_on_prs; then
+    if [ -z "$failed" ] && ci_on_prs; then
       gh run list -R "$repo" --workflow ci.yml --commit "$start_head" --limit 20 --json databaseId,attempt,status,conclusion > "$tmp/ci" 2> "$tmp/checks.err" \
         || retry "ci runs of $start_head not listed: $(tr '\n' ' ' < "$tmp/checks.err")"
       ci=$(jq -r 'if any(.[]; .status != "completed") then "running" elif any(.[]; .conclusion == "success") then "proven" else "none" end' "$tmp/ci" 2> /dev/null) \
         || retry "ci runs of $start_head not listed: gh run list printed no JSON array"
       ci=${ci%"$cr"}
+      [ "$none_required" = 1 ] || [ "$ci" = running ] || ci=proven
     fi
 
     if [ "$mergeable" = UNKNOWN ] || [ "$merge_state" = UNKNOWN ]; then
@@ -493,14 +498,24 @@ while :; do
   run=$(jq -r '[.[] | select(.conclusion == "success" or .attempt > 1)] | first // empty | "\(.databaseId) \(.attempt) \(.status)"' "$tmp/runs") \
     || retry "ci runs of $start_head not listed: gh run list printed no JSON array"
   run=${run%"$cr"}
-  [ -n "$run" ] || stop "merge refused: $refusal"
+  # A run still going (the real one behind a skipped draft run, #191) makes the refusal a timing
+  # race: retry next fire, never stop and never rerun.
+  going=$(jq -r '[.[] | select(.status != "completed")] | first // empty | .databaseId' "$tmp/runs") \
+    || retry "ci runs of $start_head not listed: gh run list printed no JSON array"
+  going=${going%"$cr"}
+  if [ -z "$run" ]; then
+    [ -z "$going" ] || retry "merge refused while ci run $going is still running: $refusal"
+    stop "merge refused: $refusal"
+  fi
   # shellcheck disable=SC2086 # three words: id, attempt, status
   set -- $run
   # reran: this process already reran it, even if GitHub's list still lags at attempt 1.
   if [ "$2" -gt 1 ] || [ "$reran" = 1 ]; then
     [ "$3" = completed ] || retry "merge refused while ci run $1 reruns: $refusal"
+    [ -z "$going" ] || retry "merge refused while ci run $going is still running: $refusal"
     stop "merge refused: $refusal"
   fi
+  [ -z "$going" ] || retry "merge refused while ci run $going is still running: $refusal"
   echo "$me: merge refused ($refusal); rerunning green ci run $1 once (gantry#134)" >&2
   gh run rerun "$1" -R "$repo" > /dev/null 2>&1 || retry "ci run $1 not rerun (gh run rerun failed)"
   reran=1
