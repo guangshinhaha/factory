@@ -308,6 +308,127 @@ test_hold_results_hold_with_a_reset_and_stop_naming_a_dependency() {
   assert_eq 0 "$(count_calls 'sf-hold')" "sf-hold calls"
 }
 
+# depends_world <body>: issue 3 exists, and issue 7's body is <body> (#170).
+depends_world() {
+  echo 3 | fixture gh issue view 3 -R "$REPO" --json number -q .number
+  printf '%s\n' "$1" | fixture gh issue view 7 -R "$REPO" --json body -q .body
+  : | fixture gh issue edit 7 -R "$REPO" --body-file -
+  : | fixture gh issue edit 7 -R "$REPO" --remove-label ready
+  : | fixture gh issue edit 7 -R "$REPO" --add-label ready
+}
+intake_needs_3() {
+  finish intake 'factory-result: {"station":"intake","status":"hold","reason":"needs the parser","depends_on":[3]}' failed
+}
+
+test_intake_hold_for_an_existing_issue_adds_the_depends_on_line_and_keeps_ready() {
+  world
+  acts
+  depends_world 'Done when: it greets'
+  intake_needs_3
+  acts
+  assert_eq 0 "$(count_calls 'sf-stop')" "sf-stop calls"
+  assert_called "gh issue edit 7 -R acme/app --body-file -"
+  assert_called "gh issue edit 7 -R acme/app --remove-label ready"
+  assert_called "gh issue edit 7 -R acme/app --add-label ready"
+  # The body is the old body, a blank line, then the line: nothing else changes.
+  assert_eq "Done when: it greets|Depends on #3" "$(grep -x -A2 'Done when: it greets' "$FAKE_LOG.stdin" | grep -v '^--$' | tr '\n' '|' | sed 's/||/|/;s/|$//')" "edited body"
+  assert_contains "$(posted_of depends)" 'added the line `Depends on #3`'
+  assert_contains "$(posted_of depends)" "deps\":[3]"
+}
+
+test_intake_hold_adds_every_named_issue_on_one_line() {
+  world
+  acts
+  echo 4 | fixture gh issue view 4 -R "$REPO" --json number -q .number
+  depends_world 'Done when: it greets'
+  finish intake 'factory-result: {"station":"intake","status":"hold","reason":"needs two","depends_on":[4,3]}' failed
+  acts
+  assert_eq 0 "$(count_calls 'sf-stop')" "sf-stop calls"
+  assert_contains "$(posted_of depends)" '`Depends on #3, #4`'
+}
+
+test_depends_on_line_already_applied_only_puts_ready_back() {
+  world
+  acts
+  depends_world 'Done when: it greets
+
+Depends on #3'
+  timeline "[$READY_EVENT,$(marker_comment '{"kind":"depends","deps":[3]}' 2026-11-01T00:05:00Z)]"
+  intake_needs_3
+  acts
+  assert_eq 0 "$(count_calls 'sf-stop')" "sf-stop calls"
+  assert_eq 0 "$(count_calls 'gh issue edit 7 -R acme/app --body-file -')" "body edits"
+  assert_eq 0 "$(posted_of depends | wc -l | tr -d ' ')" "depends comments"
+  assert_called "gh issue edit 7 -R acme/app --add-label ready"
+}
+
+test_a_depends_on_line_a_person_wrote_is_not_ours_so_the_hold_stops() {
+  world
+  acts
+  depends_world 'Done when: it greets
+
+Depends on #3'
+  intake_needs_3
+  acts
+  assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" 'Add a `Depends on #3` line'
+  assert_eq 0 "$(count_calls 'gh issue edit 7')" "issue edits"
+}
+
+test_hold_naming_an_issue_that_does_not_exist_or_itself_still_stops() {
+  world
+  acts
+  depends_world 'Done when: it greets'
+  finish intake 'factory-result: {"station":"intake","status":"hold","reason":"needs 99","depends_on":[99]}' failed
+  acts
+  assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" 'Add a `Depends on #99` line'
+  assert_eq 0 "$(count_calls 'gh issue edit 7')" "issue edits"
+}
+
+test_hold_naming_the_issue_itself_still_stops() {
+  world
+  acts
+  echo 7 | fixture gh issue view 7 -R "$REPO" --json number -q .number
+  depends_world 'Done when: it greets'
+  finish intake 'factory-result: {"station":"intake","status":"hold","reason":"self","depends_on":[7]}' failed
+  acts
+  assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" 'Add a `Depends on #7` line'
+  assert_eq 0 "$(count_calls 'gh issue edit 7')" "issue edits"
+}
+
+test_hold_with_a_depends_on_that_is_not_a_plain_issue_number_still_stops() {
+  world
+  acts
+  depends_world 'Done when: it greets'
+  finish intake 'factory-result: {"station":"intake","status":"hold","reason":"odd","depends_on":["3; rm"]}' failed
+  acts
+  assert_eq 1 "$(count_calls 'sf-stop')" "sf-stop calls"
+  assert_eq 0 "$(count_calls 'gh issue edit 7')" "issue edits"
+}
+
+test_an_issue_a_person_stopped_is_never_edited() {
+  world
+  acts
+  depends_world 'Done when: it greets'
+  echo needs-shin | fixture gh issue view 7 -R "$REPO" --json labels -q '[.labels[].name] | join(",")'
+  intake_needs_3
+  acts
+  assert_eq 1 "$(count_calls 'sf-stop')" "sf-stop calls"
+  assert_eq 0 "$(count_calls 'gh issue edit 7')" "issue edits"
+}
+
+test_a_failed_body_edit_leaves_the_issue_ready_for_the_next_fire() {
+  world
+  acts
+  depends_world 'Done when: it greets'
+  fixture gh issue edit 7 -R "$REPO" --body-file - < /dev/null
+  fixture_exit 1 'gh: HTTP 502'
+  intake_needs_3
+  act
+  assert_eq 1 "$act_status" "fire status (the next fire retries)"
+  assert_eq 0 "$(count_calls 'sf-stop')" "sf-stop calls"
+  assert_eq 0 "$(count_calls 'gh issue edit 7 -R acme/app --remove-label ready')" "ready removals"
+}
+
 test_hold_result_with_provider_and_reset_calls_sf_hold() {
   world
   to_review

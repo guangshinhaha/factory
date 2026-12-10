@@ -1094,6 +1094,63 @@ act_cleanup() {
   stage cleanup
 }
 
+# apply_depends <result json>: an intake hold names open issues the work needs and no provider (#170).
+# When the fix is only a missing `Depends on` line, add it: append `Depends on #N, #M` to the issue
+# body (the body's own bytes stay as they were), say so in one comment, and take `ready` off and put
+# it back, so the dead Run is history and sf-state's `hold` waits for those issues to close. Applied
+# only when every N is a different issue that exists in this repo (at most 5), the issue is `ready`
+# and not `needs-shin`, and the body does not already carry the line. The comment's marker lets a
+# fire that died part way resume: marker without the line adds the line; marker with the line only
+# relabels; the line without the marker (a person's, or an earlier window's) is not ours: stop.
+# Returns 0 applied, 1 not this shape (the caller stops as before), 2 a read or write failed (next fire retries).
+apply_depends() {
+  ad_nums=$(printf '%s\n' "$1" | jq_lf -r 'if (.depends_on | type) == "array" and (.depends_on | length) >= 1 and (.depends_on | length) <= 5
+      and all(.depends_on[]; type == "number" and . == floor and . > 0)
+    then .depends_on | unique | map(tostring) | join(" ") else empty end') || return 1
+  ad_nums=${ad_nums%"$cr"}
+  [ -n "$ad_nums" ] || return 1
+  ad_line=
+  for ad_n in $ad_nums; do
+    [ "$ad_n" != "$issue" ] || return 1
+    [ "$(gh issue view "$ad_n" -R "$repo" --json number -q .number 2> /dev/null | tr -d '\r')" = "$ad_n" ] || return 1
+    ad_line=${ad_line:+$ad_line, }#$ad_n
+  done
+  ad_refs=$ad_line
+  ad_line="Depends on $ad_line"
+  ad_labels=$(gh issue view "$issue" -R "$repo" --json labels -q '[.labels[].name] | join(",")' 2> /dev/null) || return 1
+  case ",${ad_labels%"$cr"}," in
+    *,needs-shin,*) return 1 ;;
+    *,ready,*) ;;
+    *) return 1 ;;
+  esac
+  gh issue view "$issue" -R "$repo" --json body -q .body > "$tmp/ad_body" 2> "$tmp/err" \
+    || { log "#$issue: body not read for the Depends on line: $(first "$tmp/err")"; return 2; }
+  ad_marks=$(markers_since_ready "$repo" "$issue") || { log "#$issue: timeline not read for the Depends on line"; return 2; }
+  ad_marked=false
+  if printf '%s\n' "$ad_marks" | jq -e 'any(.[]; .kind == "depends")' > /dev/null; then ad_marked=true; fi
+  ad_has=false
+  if tr -d '\r' < "$tmp/ad_body" | grep -qxF "$ad_line"; then ad_has=true; fi
+  if [ "$ad_has" = true ] && [ "$ad_marked" = false ]; then return 1; fi
+  if [ "$ad_marked" = false ]; then
+    ad_why=$(defuse "$(rget "$1" .reason)")
+    # shellcheck disable=SC2016 # backticks in the posted text are Markdown
+    printf 'factory: the issue needs %s first (%s), so the factory added the line `%s` to the end of the issue body and changed nothing else. The issue stays `ready` and starts once those issues close. To undo, delete the line.\n\n<!-- factory:{"kind":"depends","deps":[%s]} -->\n' \
+      "$ad_refs" "$ad_why" "$ad_line" "$(printf '%s' "$ad_nums" | tr ' ' ',')" | comment || return 2
+  fi
+  if [ "$ad_has" = false ]; then
+    { cat "$tmp/ad_body"; printf '\n%s\n' "$ad_line"; } > "$tmp/ad_new"
+    gh issue edit "$issue" -R "$repo" --body-file - < "$tmp/ad_new" > /dev/null 2> "$tmp/err" \
+      || { log "#$issue: Depends on line not added: $(first "$tmp/err")"; return 2; }
+  fi
+  gh issue edit "$issue" -R "$repo" --remove-label ready > /dev/null 2> "$tmp/err" \
+    || { log "#$issue: ready not removed after the Depends on line: $(first "$tmp/err")"; return 2; }
+  gh issue edit "$issue" -R "$repo" --add-label ready > /dev/null 2> "$tmp/err" \
+    || gh issue edit "$issue" -R "$repo" --add-label ready > /dev/null 2> "$tmp/err" \
+    || { log "#$issue: ready not put back after the Depends on line: $(first "$tmp/err")"; return 1; }
+  log "#$issue: added \`$ad_line\` to the body; the issue stays ready"
+  return 0
+}
+
 # act_stop <reason> [run task [dispatch [agent_failed]]]
 act_stop() {
   reason=$1
@@ -1152,6 +1209,10 @@ act_stop() {
       if [ -n "$provider" ] && [ -n "$reset" ]; then
         sf-hold --repo "$repo" "$issue" "$provider" "$reset" >&2
       elif [ -n "$deps" ]; then
+        ad_rc=0
+        if [ "$st" = intake ]; then apply_depends "$rj" || ad_rc=$?; else ad_rc=1; fi
+        if [ "$ad_rc" = 0 ]; then return 0; fi
+        if [ "$ad_rc" = 2 ]; then return 1; fi
         stop_now "$title needs $deps first ($(rget "$rj" .reason)). Add a \`Depends on $deps\` line to the issue, then label it ready again." >&2
       else
         stop_now "$title hold names no provider and reset, and no depends_on: $(rget "$rj" .reason)" >&2
