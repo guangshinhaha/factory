@@ -23,28 +23,61 @@ usage_error() {
 run_bounded() {
   rb_s=$1
   shift
+  case $rb_s in
+    '' | *[!0-9]*)
+      "$@"
+      return
+      ;;
+  esac
   # An asynchronous command's stdin is /dev/null (dash applies that after an explicit `<&0`), so the
-  # caller's stdin goes through fd 9, which the fork inherits, for a piped body to arrive. No script
-  # here uses fd 9 (sf-act uses 3 and 4).
-  # A closed stdin stays closed: `exec 9<&0` on it would kill the script under dash.
-  if (exec 9<&0) 2> /dev/null; then exec 9<&0; else exec 9< /dev/null; fi
-  "$@" <&9 9<&- &
-  rb_pid=$!
-  exec 9<&-
-  # The watcher sleeps in its own background process and kills it when the command ends first, so no
-  # sleep outlives the call; its output is closed so it never holds a caller's pipe open.
+  # caller's stdin goes through a spare fd, which the fork inherits, for a piped body to arrive. The
+  # spare is the first of 9..5 the caller has not opened (sf-act uses 3 and 4), and only it is closed.
+  # A closed stdin stays closed: `exec N<&0` on it would kill the script under dash.
+  rb_fd=
+  for rb_try in 9 8 7 6 5; do
+    if ! (eval ": <&$rb_try") 2> /dev/null; then
+      rb_fd=$rb_try
+      break
+    fi
+  done
+  if [ -n "$rb_fd" ] && (eval "exec $rb_fd<&0") 2> /dev/null; then
+    eval "exec $rb_fd<&0"
+    eval '"$@" <&'$rb_fd' '$rb_fd'<&- &'
+    rb_pid=$!
+    eval "exec $rb_fd<&-"
+  else
+    "$@" < /dev/null &
+    rb_pid=$!
+  fi
+  # The watcher counts the bound in one-second sleeps, each its own background process, so TERM from
+  # the caller (the command ended first) kills the sleep in progress and none outlives the call. It
+  # also ends within a second if the caller itself is gone. Fired, it TERMs the command and exits 97,
+  # which tells a timeout from a command that exits 143 on its own.
+  rb_ppid=$$
   {
-    sleep "$rb_s" &
-    rb_sleep=$!
-    trap 'kill "$rb_sleep"; exit 0' TERM
-    wait "$rb_sleep" && kill "$rb_pid"
+    rb_term=
+    rb_sleep=
+    rb_n=0
+    trap 'rb_term=1; [ -z "$rb_sleep" ] || kill "$rb_sleep"' TERM
+    while [ "$rb_n" -lt "$rb_s" ]; do
+      sleep 1 &
+      rb_sleep=$!
+      [ -z "$rb_term" ] || kill "$rb_sleep"
+      wait "$rb_sleep"
+      [ -z "$rb_term" ] || exit 0
+      kill -0 "$rb_ppid" || exit 0
+      rb_n=$((rb_n + 1))
+    done
+    kill "$rb_pid"
+    exit 97
   } > /dev/null 2>&1 &
   rb_watch=$!
   rb_rc=0
-  wait "$rb_pid" || rb_rc=$?
+  wait "$rb_pid" 2> /dev/null || rb_rc=$?
   kill "$rb_watch" > /dev/null 2>&1 || :
-  wait "$rb_watch" > /dev/null 2>&1 || :
-  if [ "$rb_rc" -eq 143 ]; then
+  rb_wrc=0
+  wait "$rb_watch" > /dev/null 2>&1 || rb_wrc=$?
+  if [ "$rb_rc" -eq 143 ] && [ "$rb_wrc" -eq 97 ]; then
     echo "timed out after ${rb_s}s: $*" >&2
     return 124
   fi

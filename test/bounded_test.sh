@@ -1,5 +1,6 @@
 # shellcheck shell=sh
 # shellcheck disable=SC2016 # sh code and fake scripts in single quotes
+# shellcheck disable=SC2009 # BSD ps and grep: pgrep is missing in Git Bash
 # lib/factory.sh run_bounded and the bounded gh: a hung gh ends after SF_GH_TIMEOUT seconds, on
 # macOS too (no `timeout` command), and a normal call keeps its stdin, stdout and exit status.
 
@@ -67,19 +68,58 @@ test_a_hung_gh_makes_sf_state_fail_instead_of_hang() {
   [ "$took" -lt 10 ] || fail "sf-state took ${took}s with a 1s bound"
 }
 
+# sleeps_now: how many of the watcher's orphaned sleeps (`sleep 1`, or the whole bound, parent init) are alive. Skipped where
+# ps has no BSD options (Git Bash).
+sleeps_now() {
+  ps -ax -o ppid= -o command= 2> /dev/null | grep -Ec "^ *1 sleep ($bound|1)\$" || :
+}
+
 test_a_bounded_call_leaves_no_sleep_behind() {
+  ps -ax -o ppid= -o command= > /dev/null 2>&1 || return 0
   mkdir -p "$TEST_TMP/ok"
   printf '#!/bin/sh\necho ok\n' > "$TEST_TMP/ok/gh"
   chmod +x "$TEST_TMP/ok/gh"
   PATH="$TEST_TMP/ok:$PATH"
-  # A bound only this run uses ($$ differs per run), so another run's watchers never match.
+  # A bound only this run uses ($$ differs per run), so another run's sleeps never match.
   bound=$((10000 + $$ % 20000))
-  SF_GH_TIMEOUT=$bound bounded 'gh a; gh b; gh c'
+  before=$(sleeps_now)
+  bounded "i=0; while [ \$i -lt 60 ]; do run_bounded $bound true; i=\$((i + 1)); done"
   assert_status0 "$status" "exit status" "$TEST_TMP/err"
-  # Skipped where ps has no BSD options (Git Bash).
-  ps -ax -o command= > "$TEST_TMP/ps" 2> /dev/null || return 0
-  left=$(grep -c "sleep $bound\$" "$TEST_TMP/ps" || :)
-  assert_eq 0 "$left" "sleeps left behind"
+  sleep 2
+  after=$(sleeps_now)
+  [ "$after" -le "$before" ] || fail "60 fast calls left $((after - before)) sleeps behind"
+}
+
+test_a_command_that_exits_143_itself_is_not_a_timeout() {
+  bounded 'run_bounded 5 sh -c "exit 143"'
+  assert_eq 143 "$status" "exit status"
+  assert_eq "" "$(cat "$TEST_TMP/err")" "stderr"
+}
+
+test_a_timeout_prints_no_job_control_noise() {
+  bounded 'run_bounded 1 sleep 20'
+  assert_eq 124 "$status" "exit status"
+  assert_eq "timed out after 1s: sleep 20" "$(cat "$TEST_TMP/err")" "stderr"
+}
+
+test_the_callers_fd_9_survives_a_bounded_call() {
+  bounded "exec 9> '$TEST_TMP/nine'; run_bounded 5 echo x; echo after >&9"
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  assert_eq "after" "$(cat "$TEST_TMP/nine")" "write to the caller's fd 9"
+}
+
+test_a_term_to_the_caller_takes_the_watcher_down() {
+  ps -ax -o command= > /dev/null 2>&1 || return 0
+  tok="tok$$x$(date +%s)"
+  env me=test sh -c ". '$FACTORY_ROOT/lib/factory.sh'; run_bounded 40 sleep 41; : $tok" > /dev/null 2>&1 &
+  caller=$!
+  sleep 1
+  kill -TERM "$caller"
+  wait "$caller" 2> /dev/null || :
+  sleep 3
+  left=$(ps -ax -o command= | grep -c "[t]${tok#t}" || :)
+  pkill -f 'sleep 41' 2> /dev/null || :
+  assert_eq 0 "$left" "processes left from the killed caller"
 }
 
 test_the_callers_fds_3_and_4_survive_a_bounded_call() {
