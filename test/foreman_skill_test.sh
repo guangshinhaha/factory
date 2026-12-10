@@ -106,6 +106,11 @@ STUB
 cat > /dev/null
 echo "heartbeat: every 3600000 ms, unchanged (nothing in flight)"
 STUB
+  cat > "$TEST_TMP/fb/sf-version" <<STUB
+#!/bin/sh
+echo "sf-version" >> "\$FAKE_LOG"
+[ -z '${VERSION_LINE:-}' ] || echo '${VERSION_LINE:-}'
+STUB
   cat > "$TEST_TMP/fb/sf-triage" <<'STUB'
 #!/bin/sh
 echo "sf-triage $*" >> "$FAKE_LOG"
@@ -116,7 +121,7 @@ STUB
 echo "gh $*" >> "$FAKE_LOG"
 echo '[]'
 STUB
-  chmod +x "$TEST_TMP/fb/sf-act" "$TEST_TMP/fb/sf-heartbeat" "$TEST_TMP/fb/sf-triage" "$TEST_TMP/fb/gh"
+  chmod +x "$TEST_TMP/fb/sf-act" "$TEST_TMP/fb/sf-heartbeat" "$TEST_TMP/fb/sf-triage" "$TEST_TMP/fb/sf-version" "$TEST_TMP/fb/gh"
   T=$(mktemp -d)
   step2_block 3 | FPROMPT=$FPROMPT awk -v repo="$REPO" '
     /^<this fire.s prompt/ { print ENVIRON["FPROMPT"]; next } { gsub(/<repo>/, repo); print }' > "$TEST_TMP/block.sh"
@@ -137,6 +142,14 @@ test_an_idle_fires_step_4_command_prints_the_prs_and_the_triage_scan_and_removes
   assert_called "gh pr list -R $REPO --state open --json number,url,headRefName"
   assert_called "sf-triage $REPO"
   [ ! -e "$T" ] || fail "$T was not removed"
+}
+
+test_step_4_runs_sf_version_and_prints_its_warning_with_the_fires_output() {
+  VERSION_LINE='version: factory plugin 0.9.0 is behind 0.9.2 on main; update: x'
+  fire_block ''
+  assert_called "sf-version"
+  assert_contains "$out" "version: factory plugin 0.9.0 is behind 0.9.2 on main"
+  assert_contains "$(cat "$FACTORY_ROOT/skills/foreman/SKILL.md")" 'When step 4 printed a `version:` line, end the line with'
 }
 
 test_a_fire_that_requests_a_dispatch_skips_the_triage_scan_but_still_prints_its_requests() {
