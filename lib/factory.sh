@@ -13,6 +13,42 @@ usage_error() {
   exit 2
 }
 
+# A time bound for gh, for macOS, which has no `timeout` command. Sourced with the rest of lib/factory.sh.
+# A hung gh call (a paginated read that never ends) would otherwise hold a foreman fire, and every
+# fire behind it, for as long as the hang lasts.
+#
+# run_bounded <seconds> <command...>: run the command with stdin, stdout and stderr as they are;
+# after <seconds> it is sent TERM and run_bounded returns 124 with a line on stderr. Any other exit
+# status is the command's own. POSIX sh only: a background watcher, no `timeout`.
+run_bounded() {
+  rb_s=$1
+  shift
+  # An asynchronous command's stdin is /dev/null unless redirected, so a piped body needs <&0.
+  "$@" <&0 &
+  rb_pid=$!
+  # The watcher's own output is closed so the sleep it leaves behind never holds a caller's pipe open.
+  { sleep "$rb_s" && kill "$rb_pid"; } > /dev/null 2>&1 &
+  rb_watch=$!
+  rb_rc=0
+  wait "$rb_pid" || rb_rc=$?
+  kill "$rb_watch" > /dev/null 2>&1 || :
+  wait "$rb_watch" > /dev/null 2>&1 || :
+  if [ "$rb_rc" -eq 143 ]; then
+    echo "timed out after ${rb_s}s: $*" >&2
+    return 124
+  fi
+  return "$rb_rc"
+}
+
+# gh: the real gh, bounded by SF_GH_TIMEOUT seconds (default 120; 0 turns the bound off).
+gh() {
+  if [ "${SF_GH_TIMEOUT:-120}" = 0 ]; then
+    command gh "$@"
+  else
+    run_bounded "${SF_GH_TIMEOUT:-120}" command gh "$@"
+  fi
+}
+
 # On Windows git-bash jq ends every output line with CRLF. cr and nl serve the readers below;
 # strip_cr <var> turns CRLF into LF in the variable (and drops one CR left at its end, where
 # $(...) took the LF), with parameter expansion only: no fork. A CR that jq printed before a

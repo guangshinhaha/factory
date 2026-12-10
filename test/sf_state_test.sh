@@ -496,6 +496,16 @@ test_dead_run_on_unreadied_issue_owes_a_stop() {
   assert_eq '[{"action":"stop","issue":7,"reason":"run run_a task build failed","run":"run_a","task":"t1"}]' "$(state)" "actions"
 }
 
+# A failed ship task on a still-ready issue (sf-ship's own stop never landed): sf-state owes the stop.
+test_failed_ship_task_on_a_ready_issue_owes_a_stop() {
+  world
+  issues '[{"number":7,"labels":[{"name":"ready"}],"body":""}]'
+  timeline 7 '[{"event":"labeled","label":{"name":"ready"},"created_at":"2026-11-01T00:00:00Z"}]'
+  runs "[$(run_json run_a 7)]"
+  tasks run_a '[{"id":"t1","status":"completed","title":"verify"},{"id":"t2","status":"failed","title":"ship"}]'
+  assert_eq '[{"action":"stop","issue":7,"reason":"run run_a task ship failed","run":"run_a","task":"t2"}]' "$(state)" "actions"
+}
+
 test_dead_run_already_stopped_owes_nothing_after_needs_shin_is_removed() {
   world
   issues '[{"number":7,"labels":[],"body":""}]'
