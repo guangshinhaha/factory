@@ -545,6 +545,48 @@ test_merge_refused_twice_stops_with_the_refusal() {
   assert_eq 1 "$(count_calls "gh run rerun")" "reruns"
 }
 
+test_refused_merge_with_a_ci_run_still_pending_is_retried_not_stopped() {
+  # #191: the draft run was skipped, the real run is still going; the refusal is a timing race.
+  world auto
+  pr OPEN false MERGEABLE CLEAN
+  fixture gh pr merge 9 -R "$REPO" --squash --match-head-commit "$HEAD_SHA" < /dev/null
+  fixture_exit 1 "X Pull request acme/app#9 is not mergeable: the base branch policy prohibits the merge."
+  ci_runs '[{"databaseId":5000,"attempt":1,"status":"completed","conclusion":"skipped"},{"databaseId":5001,"attempt":1,"status":"in_progress","conclusion":""}]'
+  ship_status
+  assert_eq 2 "$status" "exit status"
+  assert_contains "$(last_line)" "RETRY: merge refused while ci run 5001 is still running"
+  assert_eq 0 "$(count_calls "gh issue comment")" "stop comments"
+  assert_eq 0 "$(count_calls "gh run rerun")" "reruns"
+}
+
+test_refused_merge_with_a_required_check_pending_is_retried_not_stopped() {
+  # #191: the checks read green when the wait ended, and the refusal came while one was pending again.
+  world auto
+  pr OPEN false MERGEABLE CLEAN
+  printf '[{"name":"test","bucket":"pass"}]\n' | fixture_seq 1 gh pr checks 9 -R "$REPO" --required --json name,bucket
+  printf '[{"name":"test","bucket":"pending"}]\n' | fixture_seq 2 gh pr checks 9 -R "$REPO" --required --json name,bucket
+  fixture gh pr merge 9 -R "$REPO" --squash --match-head-commit "$HEAD_SHA" < /dev/null
+  fixture_exit 1 "X Pull request acme/app#9 is not mergeable: the base branch policy prohibits the merge."
+  ship_status
+  assert_eq 2 "$status" "exit status"
+  assert_contains "$(last_line)" "RETRY: merge refused while required checks are pending (test): "
+  assert_eq 0 "$(count_calls "gh issue comment")" "stop comments"
+  assert_eq 0 "$(count_calls "gh run rerun")" "reruns"
+}
+
+test_required_check_name_with_a_skipped_and_a_pending_run_waits() {
+  # #191: gh lists the skipped draft run as the check; the pending run of the same workflow hides.
+  world auto
+  with_ci
+  pr OPEN false MERGEABLE CLEAN
+  checks '[{"name":"test","bucket":"skipping"}]'
+  ci_runs '[{"databaseId":5000,"attempt":1,"status":"completed","conclusion":"skipped"},{"databaseId":5001,"attempt":1,"status":"in_progress","conclusion":""}]'
+  SF_SHIP_WAIT=0 ship_status
+  assert_eq 2 "$status" "exit status"
+  assert_contains "$(last_line)" "RETRY: PR #9 still pending after 0s: ci.yml run"
+  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
+}
+
 test_rerun_is_not_repeated_on_a_later_fire() {
   world auto
   pr OPEN false MERGEABLE CLEAN
