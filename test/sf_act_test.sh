@@ -1268,3 +1268,30 @@ test_a_ship_retry_broken_by_a_different_answer_starts_the_count_again() {
   done
   assert_eq 0 "$(stall_comments)" "comments"
 }
+
+test_a_hand_made_retry_label_with_a_leading_zero_does_not_abort_the_fire() {
+  world
+  to_ship
+  printf 'RETRY: checks pending\n' > "$TEST_TMP/sf-ship.out"
+  echo 2 > "$TEST_TMP/sf-ship.exit"
+  finish verify "$VERIFIED"
+  echo "retry-ship:08:$(printf "%s" "RETRY: checks pending" | cksum | cut -d" " -f1)" > "$GH_SIM/labels"
+  acts
+  acts
+  assert_eq ready "$(status_of ship)" "ship"
+}
+
+test_a_backtick_in_the_retry_reason_stays_out_of_the_stall_comment_code_span() {
+  world
+  to_ship
+  printf 'RETRY: fetch failed: `git` said no\n' > "$TEST_TMP/sf-ship.out"
+  echo 2 > "$TEST_TMP/sf-ship.exit"
+  finish verify "$VERIFIED"
+  i=0
+  while [ "$i" -lt 6 ]; do
+    acts
+    i=$((i + 1))
+  done
+  body=$(jq -rs '[.[] | select(.body | contains("retry-stall"))][0].body' "$GH_SIM/comments.jsonl" | head -n 1)
+  assert_eq 2 "$(printf '%s' "$body" | tr -cd '`' | wc -c | tr -d ' ')" "backticks in the first comment line"
+}
