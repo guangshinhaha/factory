@@ -32,7 +32,8 @@
 #     no required checks reported when the wait runs out: try the merge, so gh's refusal (a
 #     required review, say) stops.
 #  6. Conflicting or behind its base: the first time since the issue was last labelled ready,
-#     rebase onto origin/<base> (never merge), push through `gantry-gate-evidence
+#     rebase onto origin/<base> (never merge; no git committer identity or a rebase that fails
+#     without a conflict is a retry, #184), push through `gantry-gate-evidence
 #     --force-with-lease`, comment a rebase marker on the issue, exit 3 so review and verify
 #     rerun on the new head. A second time, or a rebase with conflicts: stop. BEHIND counts as a
 #     conflict, so a base that moves twice during review stops the issue.
@@ -423,11 +424,17 @@ rebase_once() {
     stop "PR #$pr conflicts with $base again after one rebase"
   fi
   git fetch -q origin "$base" 2> "$tmp/fetch" || retry "origin/$base not fetched: $(tr '\n' ' ' < "$tmp/fetch")"
+  # A rebase commits, so it needs a committer identity: a machine without one is a setup problem for
+  # the owner to fix once, not a decision about this PR, so the issue stays ready and retries (#184).
+  git var GIT_COMMITTER_IDENT > /dev/null 2>&1 \
+    || retry "setup: git has no committer identity here, so PR #$pr cannot be rebased; run: git config --global user.name \"<name>\" && git config --global user.email \"<email>\""
   if ! git rebase -q "origin/$base" > "$tmp/rebase" 2>&1; then
     files=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
     git rebase --abort > /dev/null 2>&1 || :
     git reset -q --hard "$start_head" 2> /dev/null || :
-    stop "rebase of PR #$pr onto $base conflicts in: ${files:-$(tr '\n' ' ' < "$tmp/rebase")}"
+    # No conflicting file: the rebase failed for another reason (git's own words, first line only).
+    [ -n "$files" ] || retry "rebase of PR #$pr onto $base failed without a conflict: $(head -n 1 "$tmp/rebase")"
+    stop "rebase of PR #$pr onto $base conflicts in: $files"
   fi
   new_head=$(git rev-parse HEAD)
   note=

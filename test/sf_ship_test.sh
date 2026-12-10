@@ -505,6 +505,43 @@ test_rebase_with_conflicting_files_stops_and_restores_the_branch() {
   assert_eq "" "$(git status --porcelain)" "worktree status"
 }
 
+# no_identity: git has no committer identity in the checkout (the machine has no global one).
+no_identity() {
+  git config --unset user.name
+  git config --unset user.email
+  git config user.useConfigOnly true
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+  export GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM
+}
+
+test_rebase_without_a_git_identity_is_a_retry_with_a_one_line_fix_not_a_stop() {
+  world auto
+  advance_main
+  pr OPEN false CONFLICTING DIRTY
+  no_identity
+  ship_status
+  assert_eq 2 "$status" "exit status"
+  assert_contains "$(last_line)" "RETRY: setup: git has no committer identity here, so PR #9 cannot be rebased; run: git config --global user.name"
+  assert_eq "$HEAD_SHA" "$(git rev-parse HEAD)" "HEAD"
+  assert_eq 0 "$(count_calls "gh issue comment")" "comments (no stop)"
+  assert_eq 0 "$(count_calls "gh issue edit")" "label edits (not needs-shin)"
+}
+
+test_rebase_that_fails_without_a_conflict_is_a_retry_with_one_line_of_git_output() {
+  world auto
+  advance_main
+  pr OPEN false CONFLICTING DIRTY
+  # A pre-rebase hook that fails: no unmerged file, so not a conflict.
+  mkdir -p .git/hooks
+  printf '#!/bin/sh\necho "hook says no" >&2\nexit 1\n' > .git/hooks/pre-rebase
+  chmod +x .git/hooks/pre-rebase
+  ship_status
+  assert_eq 2 "$status" "exit status"
+  assert_contains "$(last_line)" "RETRY: rebase of PR #9 onto main failed without a conflict: "
+  assert_eq "$HEAD_SHA" "$(git rev-parse HEAD)" "HEAD"
+  assert_eq 0 "$(count_calls "gh issue comment")" "comments (no stop)"
+}
+
 test_push_failure_after_rebase_restores_the_branch_and_retries() {
   world auto
   advance_main
