@@ -56,6 +56,8 @@ case ":$PATH:" in
 esac
 
 SHINSTACK_REPO=guangshinhaha/shinstack
+# A ship task whose sf-ship gives the same RETRY on this many fires in a row gets one comment (#196).
+RETRY_STALL_AFTER=6
 
 # trace <reason>: leave the reason where a person looks (see above). Needs the repo, so a failure
 # before it is known goes unrecorded.
@@ -755,6 +757,7 @@ step_ship() {
   rc=0
   (cd "$wt" && sf-ship --repo "$repo" "$issue" "$pr") > "$tmp/ship" || rc=$?
   last=$(awk 'NF { l = $0 } END { print l }' "$tmp/ship")
+  [ "$rc" = 2 ] || ship_retry_clear
   case $rc in
     0)
       # A consult-shin hold is not done: the task stays ready and the next fire merges once a person
@@ -774,8 +777,61 @@ step_ship() {
       review_tasks "$1" "$2" "$rd" || return 1
       done_with "$2" "$last"
       ;;
-    *) log "#$issue: sf-ship: $last (next fire retries)" ;;
+    *)
+      log "#$issue: sf-ship: $last (next fire retries)"
+      ship_retry_note "$last"
+      ;;
   esac
+}
+
+# The count of identical RETRYs lives on the issue as one label, `retry-ship:<count>:<cksum of the
+# reason>`: a label per fire is quiet where a comment per fire is not, and no local file holds it.
+
+# ship_retry_label: print the issue's retry-ship label, or nothing. Returns 1 when labels can't be read.
+ship_retry_label() {
+  sr_names=$(gh issue view "$issue" -R "$repo" --json labels -q '.labels[].name' 2> "$tmp/err") \
+    || { log "#$issue: labels not read: $(first "$tmp/err")"; return 1; }
+  printf '%s\n' "$sr_names" | tr -d "$cr" | sed -n '/^retry-ship:[0-9][0-9]*:[0-9][0-9]*$/{p;q;}'
+}
+
+# ship_retry_clear: a ship that did not answer RETRY ends the streak. Best effort.
+ship_retry_clear() {
+  sr_old=$(ship_retry_label) || return 0
+  [ -n "$sr_old" ] || return 0
+  gh issue edit "$issue" -R "$repo" --remove-label "$sr_old" > /dev/null 2> "$tmp/err" \
+    || log "#$issue: label $sr_old not removed: $(first "$tmp/err")"
+}
+
+# ship_retry_note <reason>: count one more RETRY with this reason. The RETRY_STALL_AFTER-th in a row
+# posts one comment naming the reason (never stops the issue: the cause is not a decision about the
+# PR); a different reason starts the count again. Best effort: a failure is logged and the next fire
+# counts again.
+# shellcheck disable=SC2016 # backticks in the posted text are Markdown
+ship_retry_note() {
+  sr_id=$(printf '%s' "$1" | cksum | cut -d' ' -f1)
+  sr_old=$(ship_retry_label) || return 0
+  sr_n=1
+  case "$sr_old" in
+    retry-ship:*:"$sr_id")
+      sr_n=${sr_old#retry-ship:}
+      sr_n=$((${sr_n%%:*} + 1))
+      ;;
+  esac
+  [ "$sr_n" -le "$RETRY_STALL_AFTER" ] || return 0
+  sr_new=retry-ship:$sr_n:$sr_id
+  if [ "$sr_n" -eq "$RETRY_STALL_AFTER" ]; then
+    sr_marks=$(markers_since_ready "$repo" "$issue") || { log "#$issue: retry stall not posted: timeline not read"; return 0; }
+    if ! printf '%s\n' "$sr_marks" | jq -e --arg id "$sr_id" 'any(.[]; .kind == "retry-stall" and .id == $id)' > /dev/null 2>&1; then
+      printf 'factory: sf-ship answered RETRY on %s fires in a row with the same reason: `%s`. That does not look like it will clear by itself (a machine setup problem, or a required check that never reports). The issue stays ready and the factory keeps retrying; fix the cause, or stop the issue.\n\n<!-- factory:{"kind":"retry-stall","id":"%s"} -->\n' \
+        "$sr_n" "$(consult_field "${1#RETRY: }")" "$sr_id" | comment || return 0
+    fi
+  fi
+  gh label create "$sr_new" -R "$repo" --force --description "factory: counts identical sf-ship RETRYs" --color EDEDED > /dev/null 2> "$tmp/err" \
+    || { log "#$issue: label $sr_new not created: $(first "$tmp/err")"; return 0; }
+  set -- --add-label "$sr_new"
+  [ -z "$sr_old" ] || set -- "$@" --remove-label "$sr_old"
+  gh issue edit "$issue" -R "$repo" "$@" > /dev/null 2> "$tmp/err" || log "#$issue: label $sr_new not set: $(first "$tmp/err")"
+  return 0
 }
 
 # queue_debrief <run> <ship task>: debrief + lessons after the merge. The issue is closed, so a

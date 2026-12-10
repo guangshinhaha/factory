@@ -31,6 +31,34 @@ if [ "${1:-}" = issue ] && [ "${2:-}" = comment ]; then
   echo "https://github.com/$repo/issues/$3#issuecomment"
   exit 0
 fi
+case "$*" in
+  # The retry-ship labels sf-act keeps (#196) live in $GH_SIM/labels, one name per line.
+  "issue view "*" --json labels -q .labels[].name")
+    [ -z "${FAKE_LOG:-}" ] || printf '%s\n' "gh $*" >> "$FAKE_LOG"
+    [ ! -f "$GH_SIM/labels" ] || cat "$GH_SIM/labels"
+    exit 0
+    ;;
+  "label create retry-ship:"*)
+    [ -z "${FAKE_LOG:-}" ] || printf '%s\n' "gh $*" >> "$FAKE_LOG"
+    exit 0
+    ;;
+  "issue edit "*" retry-ship:"*)
+    [ -z "${FAKE_LOG:-}" ] || printf '%s\n' "gh $*" >> "$FAKE_LOG"
+    shift 5
+    [ -f "$GH_SIM/labels" ] || : > "$GH_SIM/labels"
+    while [ $# -ge 2 ]; do
+      case "$1" in
+        --add-label) printf '%s\n' "$2" >> "$GH_SIM/labels" ;;
+        --remove-label)
+          grep -vxF "$2" "$GH_SIM/labels" > "$GH_SIM/labels.new" || :
+          mv "$GH_SIM/labels.new" "$GH_SIM/labels"
+          ;;
+      esac
+      shift 2
+    done
+    exit 0
+    ;;
+esac
 case "${1:-} ${2:-}" in
   "api repos/"*"/issues/comments?"*)
     [ -n "${GH_SIM_QUIET:-}" ] || [ -z "${FAKE_LOG:-}" ] || printf '%s\n' "gh $*" >> "$FAKE_LOG"
