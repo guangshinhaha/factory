@@ -6,6 +6,16 @@ and every 60 minutes when the repo is idle; each fire sets the next interval (`s
 create the task). See CLAUDE.md for the layout and the plan issue (#11), and `docs/decisions/t3-dispatch.md`
 for how stations are dispatched.
 
+## Stall watchdog (#207)
+
+After `sf-act`, each fire runs `sf-watch`: for a `ready` issue whose PR (or, with no PR, the issue itself) has not
+moved for an hour (`SF_WATCH_STALL_SECS`), it runs the pinned merge through `sf-ship` when the PR is green, verified and reviewed at its head (and its
+worktree is clean and current), so the watchdog never stops an issue the normal path would not, (a PR the merge rules reserve for you answers PARKED and is only reported), reruns a transient CI failure
+once, marks a finished draft PR ready and starts CI, and says why a ready issue with a free slot has not started.
+Each action leaves one `stall` marker comment; the first time a class appears the repo gets one `foreman stall:
+<class>` issue; and the issue `factory: daily status` gets one line a day (merged today, median open-to-merge,
+stalled now). It never stops an issue, and it stays quiet about a merge RETRY that #196's retry-stall already said.
+
 ## Config
 
 Set in the target repo's CLAUDE.md, on its default branch. `sf-init` adds `factory-concurrency` and `factory-sensitive`.
