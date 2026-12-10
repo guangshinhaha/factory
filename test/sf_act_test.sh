@@ -1295,3 +1295,53 @@ test_a_backtick_in_the_retry_reason_stays_out_of_the_stall_comment_code_span() {
   body=$(jq -rs '[.[] | select(.body | contains("retry-stall"))][0].body' "$GH_SIM/comments.jsonl" | head -n 1)
   assert_eq 2 "$(printf '%s' "$body" | tr -cd '`' | wc -c | tr -d ' ')" "backticks in the first comment line"
 }
+
+# #160: the debrief's docs PR is shipped by sf-ship --debrief; a wait keeps lessons ready for the next fire.
+to_lessons() {
+  world
+  to_ship
+  echo "MERGED abc123" > "$TEST_TMP/sf-ship.out"
+  finish verify "$VERIFIED"
+  acts
+  issues '[]'
+  prs '[]'
+  echo "PASS" | fixture gantry-gate-evidence
+  # The debrief PR is already open (an earlier fire opened it).
+  open_pr debrief-app-7 13
+  finish debrief 'notes
+factory-result: {"station":"debrief","status":"debriefed","lessons":[]}'
+}
+
+test_the_debrief_pr_is_shipped_and_lessons_complete_when_it_merges() {
+  to_lessons
+  echo "MERGED def456" > "$TEST_TMP/sf-ship.out"
+  acts
+  assert_called "sf-ship --repo acme/app --debrief 7 13"
+  assert_eq completed "$(status_of lessons)" "lessons"
+  assert_eq 0 "$(count_calls 'gh pr create')" "PRs opened"
+}
+
+test_a_debrief_pr_still_waiting_keeps_lessons_for_the_next_fire() {
+  to_lessons
+  echo "RETRY: PR #13 still pending after 600s: test" > "$TEST_TMP/sf-ship.out"
+  echo 2 > "$TEST_TMP/sf-ship.exit"
+  acts
+  assert_called "sf-ship --repo acme/app --debrief 7 13"
+  assert_eq ready "$(status_of lessons)" "lessons"
+  # The next fire: it merged.
+  echo "MERGED def456" > "$TEST_TMP/sf-ship.out"
+  echo 0 > "$TEST_TMP/sf-ship.exit"
+  acts
+  assert_eq 2 "$(count_calls 'sf-ship --repo acme/app --debrief 7 13')" "debrief ship calls"
+  assert_eq completed "$(status_of lessons)" "lessons"
+}
+
+test_a_debrief_pr_sf_ship_stopped_is_left_for_the_owner_and_lessons_complete() {
+  to_lessons
+  echo "STOPPED: required checks failed on PR #13: test" > "$TEST_TMP/sf-ship.out"
+  echo 1 > "$TEST_TMP/sf-ship.exit"
+  acts
+  assert_called "sf-ship --repo acme/app --debrief 7 13"
+  assert_eq completed "$(status_of lessons)" "lessons"
+  assert_contains "$(cat "$TEST_TMP/act.log" 2> /dev/null; cat "$TEST_TMP/err")" "debrief PR #13 left for the owner"
+}

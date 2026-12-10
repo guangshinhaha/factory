@@ -17,7 +17,8 @@
 #   ship       sf-ship; merged or parked -> `debrief` (fresh branch from origin's default, never
 #              the PR branch, so the verdict stands) + inline `lessons`; rebased -> new review,
 #              verify and ship
-#   lessons    pushes debrief's notes as a docs PR, files general lessons as shinstack friction
+#   lessons    pushes debrief's notes as a docs PR, files general lessons as shinstack friction, and ships
+#              the docs PR with `sf-ship --debrief` (merged, parked or left for the owner; waiting: next fire)
 # A review whose findings all need only PR body text reports `body_only` + `body_append`: sf-act
 # appends the text to the PR body and carries on, in any round (#53).
 # Round 2 tasks (after review findings or a verify FAIL in round 1) carry the suffix ` r2`.
@@ -865,9 +866,9 @@ step_shipped() {
 step_lessons() {
   d=$(find_task debrief)
   if ! dj=$(need_result "$d" debrief); then done_with "$2" "no lessons: $dj"; return; fi
+  db=$(debrief_branch)
+  wt=$(branch_wt "$db")
   if [ "$(rget "$dj" .status)" = debriefed ]; then
-    db=$(debrief_branch)
-    wt=$(branch_wt "$db")
     if [ -n "$wt" ] && [ -z "$(open_pr "$db")" ]; then
       if (cd "$wt" && gantry-gate-evidence) > "$tmp/gate" 2>&1; then
         def=$(default_ref) || return 1
@@ -898,6 +899,22 @@ step_lessons() {
         || { log "friction issue not filed: $(first "$tmp/err")"; return 1; }
       printf '%s\n' "$t" >> "$tmp/titles"
     done < "$tmp/lessons"
+  fi
+  # The docs PR has no review or verify behind it, so sf-ship --debrief merges a docs-only one that
+  # passes its checks under the repo's merge rules, and parks or leaves anything else for the owner
+  # (#160). Still waiting (a check pending, a rebase): the task stays ready and the next fire asks again.
+  if [ "$(rget "$dj" .status)" = debriefed ] && [ -n "$wt" ]; then
+    dpr=$(open_pr "$db") || { log "open PRs for $db not listed"; return 1; }
+    if [ -n "$dpr" ]; then
+      rc=0
+      (cd "$wt" && sf-ship --repo "$repo" --debrief "$issue" "$dpr") > "$tmp/ship" || rc=$?
+      last=$(awk 'NF { l = $0 } END { print l }' "$tmp/ship")
+      case $rc in
+        0) log "#$issue: debrief PR #$dpr: $last" ;;
+        1) log "#$issue: debrief PR #$dpr left for the owner: $last" ;;
+        *) log "#$issue: debrief PR #$dpr: $last (next fire retries)"; return 0 ;;
+      esac
+    fi
   fi
   post_timeline
   done_with "$2" "lessons filed"

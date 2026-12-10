@@ -2,7 +2,11 @@
 # sf-ship: the factory's merge exit. Reruns the evidence gate and verdict check itself, then per
 # the base branch's `shinstack-mode` either merges (auto) or marks the PR ready for review and
 # leaves it (supervised, manual, or no declaration).
-# Usage: sf-ship [--repo owner/repo] <issue> <pr>
+# Usage: sf-ship [--repo owner/repo] [--debrief] <issue> <pr>
+# --debrief: the PR is a debrief's docs PR (no review or verify ran on it, #160). It skips the
+#     verdict and review gates, holds for the owner unless every changed path is under docs/solutions/
+#     (and the usual merge rules and gates in step 4 pass), and a stop is only reported: the closed
+#     issue gets no stop comment and no label, and the last line is still `STOPPED: <reason>`.
 # Run it in the PR branch's worktree, checked out at the PR head with a clean tree.
 #
 # Steps:
@@ -69,7 +73,12 @@ if [ "${1:-}" = --repo ]; then
   repo=$2
   shift 2
 fi
-[ $# -eq 2 ] || usage_error "usage: sf-ship [--repo owner/repo] <issue> <pr>"
+debrief=
+if [ "${1:-}" = --debrief ]; then
+  debrief=1
+  shift
+fi
+[ $# -eq 2 ] || usage_error "usage: sf-ship [--repo owner/repo] [--debrief] <issue> <pr>"
 issue=$1
 pr=$2
 is_number "$issue" || usage_error "issue [$issue] is not a number"
@@ -90,6 +99,11 @@ retry() {
 }
 
 stop() {
+  if [ -n "$debrief" ]; then
+    echo "$me: debrief PR #$pr not shipped: $1" >&2
+    echo "STOPPED: $1"
+    exit 1
+  fi
   sh "$bindir/sf-stop" --repo "$repo" --pr "$pr" "$issue" "$1" >&2 || echo "$me: sf-stop failed; fail the ship task so sf-state owes the stop" >&2
   echo "STOPPED: $1"
   exit 1
@@ -158,12 +172,13 @@ run_gate() {
 # shellcheck disable=SC2086 # $bug is empty or one flag
 run_gate gantry-gate-evidence $bug \
   || stop "evidence gate failed: $(tr '\n' ' ' < "$tmp/gate")"
-run_gate gantry-verdict-check --pr "$pr" --repo "$repo" --no-label \
+[ -n "$debrief" ] || run_gate gantry-verdict-check --pr "$pr" --repo "$repo" --no-label \
   || stop "verdict check failed: $(tr '\n' ' ' < "$tmp/gate")"
 
 # A review must have run at this head: a trusted comment naming the head with a `Covered:` line
 # and a `Findings:` line (the review station's), or sf-act's `Codex review not run: <reason>`.
 # The DAG's order alone isn't proof: a task can be completed by hand.
+if [ -z "$debrief" ]; then
 gh api "repos/$repo/issues/$pr/comments" --paginate > "$tmp/comments" \
   || retry "comments of PR #$pr not read (gh api failed)"
 reviewed=$(jq -s --arg head "$head" '
@@ -174,6 +189,7 @@ reviewed=$(jq -s --arg head "$head" '
   "$tmp/comments" 2> /dev/null) || retry "comments of PR #$pr not read: gh api printed no JSON array"
 reviewed=${reviewed%"$cr"}
 [ "$reviewed" = true ] || stop "no review for PR #$pr head $head: no trusted comment naming the head with Covered: and Findings: lines, or Codex review not run: <reason>"
+fi
 
 # --- 4. Mode from the base branch --------------------------------------------------------------
 git fetch -q origin "$base" 2> "$tmp/fetch" || retry "origin/$base not fetched: $(tr '\n' ' ' < "$tmp/fetch")"
@@ -250,6 +266,10 @@ merge_hold() {
   # git still quotes a name with a quote or control character in it; no gate could match that.
   if grep -q "$(printf '\t')\"" "$tmp/changed"; then
     hold="the PR changes a file whose name can't be checked against the gates" && return 0
+  fi
+  # A debrief PR is merged without review or verify, so only notes under docs/solutions/ qualify.
+  if [ -n "$debrief" ] && awk -F '\t' '$2 !~ /^docs\/solutions\// { found = 1 } END { exit !found }' "$tmp/changed"; then
+    hold="the debrief PR changes paths outside docs/solutions/" && return 0
   fi
   [ -s "$bindir/../lib/merge-gates" ] || { hold="the factory's gate list (lib/merge-gates) is missing" && return 0; }
   cat "$bindir/../lib/merge-gates" > "$tmp/gates"
