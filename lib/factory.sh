@@ -26,7 +26,8 @@ run_bounded() {
   # An asynchronous command's stdin is /dev/null (dash applies that after an explicit `<&0`), so the
   # caller's stdin goes through fd 9, which the fork inherits, for a piped body to arrive. No script
   # here uses fd 9 (sf-act uses 3 and 4).
-  exec 9<&0
+  # A closed stdin stays closed: `exec 9<&0` on it would kill the script under dash.
+  if (exec 9<&0) 2> /dev/null; then exec 9<&0; else exec 9< /dev/null; fi
   "$@" <&9 9<&- &
   rb_pid=$!
   exec 9<&-

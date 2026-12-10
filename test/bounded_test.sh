@@ -92,3 +92,14 @@ test_the_callers_fds_3_and_4_survive_a_bounded_call() {
   assert_status0 "$status" "exit status" "$TEST_TMP/err"
   assert_eq "one two" "$(cat "$TEST_TMP/out")" "lines read around a bounded call"
 }
+
+test_a_closed_stdin_does_not_kill_the_caller() {
+  mkdir -p "$TEST_TMP/ok"
+  printf '#!/bin/sh\necho ok\n' > "$TEST_TMP/ok/gh"
+  chmod +x "$TEST_TMP/ok/gh"
+  PATH="$TEST_TMP/ok:$PATH"
+  bounded 'gh x <&-; echo after'
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  assert_eq "ok
+after" "$(cat "$TEST_TMP/out")" "output"
+}
