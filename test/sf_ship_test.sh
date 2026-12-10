@@ -395,58 +395,56 @@ overlap_world() {
   git_q branch -f main "$HEAD_SHA"
 }
 
-test_clean_pr_whose_base_moved_on_a_shared_file_rebases_and_asks_for_rereview() {
+# GitHub's own verdict decides, not file overlap: a PR that reads CLEAN ships pinned to its head even
+# though main changed the same file since it forked (#213).
+test_clean_pr_whose_base_moved_on_a_shared_file_ships_pinned_to_its_head() {
   overlap_world
   reviewed "$(review_comment OWNER "$HEAD_SHA")"
-  pr OPEN false MERGEABLE CLEAN
-  echo "PASS: pushed" | fixture gantry-gate-evidence --force-with-lease
+  pr_seq 1 OPEN false MERGEABLE CLEAN
+  pr_seq 3 MERGED false MERGEABLE CLEAN "$HEAD_SHA" abc123
   ship_status
-  assert_eq 3 "$status" "exit status ($(cat "$TEST_TMP/err"))"
-  new_head=$(git rev-parse HEAD)
-  assert_eq "REREVIEW: PR #9 rebased onto main, now at $new_head; main also changed shared.txt" "$(last_line)" "result"
-  git merge-base --is-ancestor origin/main HEAD || fail "HEAD is not on top of origin/main"
-  assert_contains "$(fake_stdin)" "main also changed shared.txt"
-  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  assert_eq "MERGED abc123" "$(last_line)" "result"
+  assert_called "gh pr merge 9 -R $REPO --squash --match-head-commit $HEAD_SHA"
+  assert_eq 0 "$(count_calls "--force-with-lease")" "pushes"
 }
 
-# main renames the file the PR edits: a rename-collapsing diff would list no overlap.
-test_base_renaming_a_file_the_pr_edited_is_not_merged_unchecked() {
-  overlap_world
-  reviewed "$(review_comment OWNER "$HEAD_SHA")"
-  git_q checkout -B main origin/main
-  git mv shared.txt moved.txt && git_q commit -m "main renames shared.txt"
-  git_q push origin main
-  git_q checkout app-7
-  git_q branch -f main "$HEAD_SHA"
-  pr OPEN false MERGEABLE CLEAN
-  echo "PASS: pushed" | fixture gantry-gate-evidence --force-with-lease
-  ship_status
-  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
-  assert_contains "$(fake_stdin)" "main also changed"
-}
-
-# A second overlap names the files instead of claiming a conflict.
-test_second_overlap_stop_names_the_files_and_does_not_claim_a_conflict() {
+# The same overlap after one rebase already happened still ships when the PR reads clean.
+test_clean_pr_on_a_shared_file_ships_even_after_one_rebase() {
   overlap_world
   reviewed "$(review_comment OWNER "$HEAD_SHA")"
   rebased='{"event":"commented","author_association":"OWNER","body":"<!-- factory:{\"kind\":\"rebase\",\"pr\":9} -->","created_at":"2026-11-02T00:00:00Z"}'
   timeline "[$READIED,$rebased]"
-  pr OPEN false MERGEABLE CLEAN
+  pr_seq 1 OPEN false MERGEABLE CLEAN
+  pr_seq 3 MERGED false MERGEABLE CLEAN "$HEAD_SHA" abc123
   ship_status
-  assert_eq 1 "$status" "exit status"
-  assert_eq "STOPPED: PR #9 and main both changed shared.txt, again after one rebase" "$(last_line)" "result"
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  assert_eq "MERGED abc123" "$(last_line)" "result"
 }
 
-test_overlap_file_names_are_defused_in_the_comment_and_the_rereview_line() {
+# A real conflict still stops, after one rebase, and names the file both sides changed.
+test_second_conflict_on_a_shared_file_stops_and_names_the_file() {
+  overlap_world
+  reviewed "$(review_comment OWNER "$HEAD_SHA")"
+  rebased='{"event":"commented","author_association":"OWNER","body":"<!-- factory:{\"kind\":\"rebase\",\"pr\":9} -->","created_at":"2026-11-02T00:00:00Z"}'
+  timeline "[$READIED,$rebased]"
+  pr OPEN false CONFLICTING DIRTY
+  ship_status
+  assert_eq 1 "$status" "exit status"
+  assert_eq "STOPPED: PR #9 conflicts with main again after one rebase; both changed: shared.txt" "$(last_line)" "result"
+  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
+}
+
+test_conflict_file_names_are_defused_in_the_stop_line() {
   overlap_world '@someone.txt'
   reviewed "$(review_comment OWNER "$HEAD_SHA")"
-  pr OPEN false MERGEABLE CLEAN
-  echo "PASS: pushed" | fixture gantry-gate-evidence --force-with-lease
+  rebased='{"event":"commented","author_association":"OWNER","body":"<!-- factory:{\"kind\":\"rebase\",\"pr\":9} -->","created_at":"2026-11-02T00:00:00Z"}'
+  timeline "[$READIED,$rebased]"
+  pr OPEN false CONFLICTING DIRTY
   ship_status
-  assert_eq 3 "$status" "exit status ($(cat "$TEST_TMP/err"))"
+  assert_eq 1 "$status" "exit status"
   assert_contains "$(last_line)" "&#64;someone.txt"
-  assert_contains "$(fake_stdin)" "&#64;someone.txt"
-  case "$(last_line)$(fake_stdin)" in *@someone*) fail "a raw @name reached the comment or the REREVIEW line" ;; esac
+  case "$(last_line)" in *@someone*) fail "a raw @name reached the stop line" ;; esac
 }
 
 test_clean_pr_whose_base_moved_on_other_files_still_merges() {

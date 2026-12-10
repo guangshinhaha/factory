@@ -49,8 +49,9 @@
 #     A required check still pending, or a ci.yml run still going at the head (the real run behind a skipped draft run, #191) is
 #     pending in step 5 and makes a refusal a retry (exit 2), never a stop or a rerun.
 #
-#     Also when the PR reads clean but origin/<base> changed a file the PR changed since it forked
-#     (a clean merge can still duplicate content): same rebase, REREVIEW names the files (#76).
+#     File overlap alone decides nothing (#213): a PR GitHub reads as clean ships pinned to its head even
+#     when origin/<base> changed a file the PR changed, and the base's own CI is the net after the merge.
+#     A stop for a conflict names the files both sides changed.
 #
 # Stopping runs sf-stop, so the issue ends `needs-shin` with the reason.
 # A consult hold prints `HELD: consult-shin` just before `PARKED`; sf-act then keeps the Run in ship.
@@ -438,9 +439,9 @@ wait_mergeable() {
   done
 }
 
-# --- 6. Conflict, or base moved on a shared file: rebase once ------------------------------------------------------------------
-# base_overlap: print the files both the PR (since it forked) and origin/<base> (since then) changed.
-# A clean merge of those can still duplicate content, and the review and CI ran before it (#76).
+# --- 6. Conflict: rebase once ------------------------------------------------------------------
+# base_overlap: print the files both the PR (since it forked) and origin/<base> (since then) changed,
+# to name them when a conflict stops or a rebase is asked for. It never decides to rebase (#213).
 base_overlap() {
   git fetch -q origin "$base" 2> "$tmp/fetch" || retry "origin/$base not fetched: $(tr '\n' ' ' < "$tmp/fetch")"
   fork=$(git merge-base "$start_head" "origin/$base") || retry "merge base of $start_head and origin/$base not read (git merge-base failed)"
@@ -455,7 +456,7 @@ rebase_once() {
   [ -z "${1:-}" ] || shared=$(defuse "$1")
   marks=$(markers_since_ready "$repo" "$issue") || retry "timeline of #$issue not read (gh api failed)"
   if printf '%s\n' "$marks" | jq -e 'any(.[]; .kind == "rebase")' > /dev/null; then
-    [ -z "$shared" ] || stop "PR #$pr and $base both changed $shared, again after one rebase"
+    [ -z "$shared" ] || stop "PR #$pr conflicts with $base again after one rebase; both changed: $shared"
     stop "PR #$pr conflicts with $base again after one rebase"
   fi
   git fetch -q origin "$base" 2> "$tmp/fetch" || retry "origin/$base not fetched: $(tr '\n' ' ' < "$tmp/fetch")"
@@ -505,10 +506,10 @@ rebase_once() {
 # --- 7. Merge ----------------------------------------------------------------------------------
 reran=0
 while :; do
-  wait_mergeable || rebase_once
-  # Clean, but origin/<base> moved on files this PR also changed: rebase and rerun the gates at the new head.
-  overlap=$(base_overlap) || exit $?
-  [ -z "$overlap" ] || rebase_once "$overlap"
+  if ! wait_mergeable; then
+    overlap=$(base_overlap) || exit $?
+    rebase_once "$overlap"
+  fi
   labels=$(gh issue view "$issue" -R "$repo" --json labels -q '[.labels[].name] | join(",")') \
     || retry "labels of #$issue not read (gh issue view failed)"
   if consult_held "$labels"; then
