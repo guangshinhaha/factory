@@ -510,7 +510,15 @@ no_identity() {
   git config --unset user.name
   git config --unset user.email
   git config user.useConfigOnly true
-  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+  # Hide the machine's config but keep its line-ending settings: on Windows, `core.autocrlf` comes from
+  # the system config, and dropping it makes every file checked out with CRLF look modified, so sf-ship
+  # stops at its clean-worktree check before it reaches the identity check.
+  : > "$TEST_TMP/noident.gitconfig"
+  for key in core.autocrlf core.eol core.safecrlf; do
+    value=$(git config --get "$key") || continue
+    git config -f "$TEST_TMP/noident.gitconfig" "$key" "$value"
+  done
+  GIT_CONFIG_GLOBAL=$TEST_TMP/noident.gitconfig GIT_CONFIG_SYSTEM=/dev/null
   export GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM
 }
 
