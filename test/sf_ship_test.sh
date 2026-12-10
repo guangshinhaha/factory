@@ -1205,3 +1205,145 @@ test_every_hook_config_name_waits_for_the_owner() {
   # Eight are named and the rest counted, so all fifteen have to hit.
   assert_held ", and 7 more"
 }
+
+# --debrief (#160): a debrief's docs PR has no review or verify; only docs/solutions/ qualifies.
+# docs_only_pr: app-7's only change is a note under docs/solutions/, at the head the PR reads.
+docs_only_pr() {
+  git rm -q feature.txt
+  mkdir -p docs/solutions
+  printf 'note\n' > docs/solutions/note.md
+  git add docs/solutions/note.md
+  git_q commit -m "docs: debrief notes"
+  git_q push -f origin app-7
+  HEAD_SHA=$(git rev-parse HEAD)
+  pr OPEN false MERGEABLE CLEAN
+  fixture gh pr merge 9 -R "$REPO" --squash --match-head-commit "$HEAD_SHA" < /dev/null
+}
+ship_debrief_status() {
+  status=0
+  sh "$FACTORY_ROOT/bin/sf-ship" --repo "$REPO" --debrief 7 9 > "$TEST_TMP/out" 2> "$TEST_TMP/err" || status=$?
+}
+
+test_debrief_docs_only_pr_merges_without_a_verdict_or_a_review() {
+  world auto
+  docs_only_pr
+  pr_seq 1 OPEN false MERGEABLE CLEAN
+  pr_seq 3 MERGED false MERGEABLE CLEAN "$HEAD_SHA" abc123
+  ship_debrief_status
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  assert_eq "MERGED abc123" "$(last_line)" "result"
+  assert_eq 0 "$(count_calls "gantry-verdict-check")" "verdict checks"
+  assert_eq 0 "$(count_calls "gh api repos/$REPO/issues/9/comments")" "review comment reads"
+  assert_called "gh pr merge 9 -R $REPO --squash --match-head-commit $HEAD_SHA"
+}
+
+test_debrief_pr_that_touches_anything_outside_docs_solutions_waits_for_the_owner() {
+  world auto
+  # The default PR changes feature.txt.
+  ship_debrief_status
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  assert_eq PARKED "$(last_line)" "result"
+  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
+  assert_contains "$(fake_stdin)" "the debrief PR changes paths outside docs/solutions/"
+}
+
+# debrief_entry_pr <setup>: app-7's only change is what <setup> (a shell command) does under docs/solutions/.
+debrief_entry_pr() {
+  git rm -q feature.txt
+  mkdir -p docs/solutions
+  eval "$1"
+  git_q commit -m "docs: debrief entry"
+  git_q checkout -f HEAD
+  git_q push -f origin app-7
+  HEAD_SHA=$(git rev-parse HEAD)
+  pr OPEN false MERGEABLE CLEAN
+}
+
+# assert_debrief_held <reason>: parked, nothing merged, and the one-line reason said.
+assert_debrief_held() {
+  ship_debrief_status
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  assert_eq PARKED "$(last_line)" "result"
+  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
+  assert_contains "$(fake_stdin)" "$1"
+}
+
+test_debrief_pr_with_a_symlink_to_a_path_outside_docs_solutions_waits_for_the_owner() {
+  world auto
+  # shellcheck disable=SC2016 # eval'd inside debrief_entry_pr
+  debrief_entry_pr 'git update-index --add --cacheinfo 120000,"$(printf ../../bin | git hash-object -w --stdin)",docs/solutions/lnk'
+  assert_debrief_held "is not a regular non-executable file"
+}
+
+test_debrief_pr_with_a_symlink_to_an_absolute_path_waits_for_the_owner() {
+  world auto
+  # shellcheck disable=SC2016 # eval'd inside debrief_entry_pr
+  debrief_entry_pr 'git update-index --add --cacheinfo 120000,"$(printf /etc/passwd | git hash-object -w --stdin)",docs/solutions/lnk'
+  assert_debrief_held "is not a regular non-executable file"
+}
+
+test_debrief_pr_that_turns_a_note_into_a_symlink_waits_for_the_owner() {
+  world auto
+  # The note is already on main, so the PR only changes its type.
+  git_q checkout main
+  mkdir -p docs/solutions
+  commit docs/solutions/note.md note
+  git_q push origin main
+  git_q checkout app-7
+  git_q merge --no-edit main
+  git_q push origin app-7
+  # shellcheck disable=SC2016 # eval'd inside debrief_entry_pr
+  debrief_entry_pr 'git update-index --cacheinfo 120000,"$(printf ../../bin | git hash-object -w --stdin)",docs/solutions/note.md'
+  assert_debrief_held "is not a regular non-executable file"
+}
+
+test_debrief_pr_with_a_gitlink_waits_for_the_owner() {
+  world auto
+  # shellcheck disable=SC2016 # the setup is eval'd inside debrief_entry_pr, so it expands there
+  debrief_entry_pr 'git update-index --add --cacheinfo 160000,"$(git rev-parse HEAD)",docs/solutions/sub && mkdir docs/solutions/sub'
+  assert_debrief_held "is not a regular non-executable file"
+}
+
+test_debrief_pr_with_an_executable_file_waits_for_the_owner() {
+  world auto
+  # shellcheck disable=SC2016 # eval'd inside debrief_entry_pr
+  debrief_entry_pr 'git update-index --add --cacheinfo 100755,"$(printf "#!/bin/sh\\n" | git hash-object -w --stdin)",docs/solutions/run.sh'
+  assert_debrief_held "is not a regular non-executable file"
+}
+
+test_debrief_pr_with_no_net_change_waits_for_the_owner() {
+  world auto
+  debrief_entry_pr ':'
+  assert_debrief_held "the debrief PR changes nothing"
+}
+
+test_debrief_pr_in_supervised_mode_is_left_ready_for_the_owner() {
+  world supervised
+  docs_only_pr
+  ship_debrief_status
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  assert_eq PARKED "$(last_line)" "result"
+  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
+}
+
+test_debrief_pr_with_a_failed_check_is_reported_without_stopping_the_closed_issue() {
+  world auto
+  docs_only_pr
+  pr OPEN false MERGEABLE BLOCKED
+  checks '[{"name":"gantry / ci-ok","bucket":"fail"}]'
+  ship_debrief_status
+  assert_eq 1 "$status" "exit status"
+  assert_eq "STOPPED: required checks failed on PR #9: gantry / ci-ok" "$(last_line)" "result"
+  assert_eq 0 "$(count_calls "gh issue comment")" "comments on the issue"
+  assert_eq 0 "$(count_calls "gh issue edit")" "label edits"
+}
+
+test_debrief_pr_with_a_pending_check_is_retried() {
+  world auto
+  docs_only_pr
+  pr OPEN false MERGEABLE BLOCKED
+  checks '[{"name":"gantry / ci-ok","bucket":"pending"}]'
+  SF_SHIP_WAIT=0 ship_debrief_status
+  assert_eq 2 "$status" "exit status"
+  assert_contains "$(last_line)" "RETRY: PR #9 still pending after 0s"
+}
