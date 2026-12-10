@@ -24,13 +24,20 @@ run_bounded() {
   rb_s=$1
   shift
   # An asynchronous command's stdin is /dev/null (dash applies that after an explicit `<&0`), so the
-  # caller's stdin goes through fd 3, which the fork inherits, for a piped body to arrive.
-  exec 3<&0
-  "$@" <&3 3<&- &
+  # caller's stdin goes through fd 9, which the fork inherits, for a piped body to arrive. No script
+  # here uses fd 9 (sf-act uses 3 and 4).
+  exec 9<&0
+  "$@" <&9 9<&- &
   rb_pid=$!
-  exec 3<&-
-  # The watcher's own output is closed so the sleep it leaves behind never holds a caller's pipe open.
-  { sleep "$rb_s" && kill "$rb_pid"; } > /dev/null 2>&1 &
+  exec 9<&-
+  # The watcher sleeps in its own background process and kills it when the command ends first, so no
+  # sleep outlives the call; its output is closed so it never holds a caller's pipe open.
+  {
+    sleep "$rb_s" &
+    rb_sleep=$!
+    trap 'kill "$rb_sleep"; exit 0' TERM
+    wait "$rb_sleep" && kill "$rb_pid"
+  } > /dev/null 2>&1 &
   rb_watch=$!
   rb_rc=0
   wait "$rb_pid" || rb_rc=$?

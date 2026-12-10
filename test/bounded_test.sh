@@ -66,3 +66,29 @@ test_a_hung_gh_makes_sf_state_fail_instead_of_hang() {
   assert_contains "$(cat "$TEST_TMP/err")" "sf-state: open issues not listed (gh issue list failed)"
   [ "$took" -lt 10 ] || fail "sf-state took ${took}s with a 1s bound"
 }
+
+test_a_bounded_call_leaves_no_sleep_behind() {
+  mkdir -p "$TEST_TMP/ok"
+  printf '#!/bin/sh\necho ok\n' > "$TEST_TMP/ok/gh"
+  chmod +x "$TEST_TMP/ok/gh"
+  PATH="$TEST_TMP/ok:$PATH"
+  # A bound only this run uses ($$ differs per run), so another run's watchers never match.
+  bound=$((10000 + $$ % 20000))
+  SF_GH_TIMEOUT=$bound bounded 'gh a; gh b; gh c'
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  # Skipped where ps has no BSD options (Git Bash).
+  ps -ax -o command= > "$TEST_TMP/ps" 2> /dev/null || return 0
+  left=$(grep -c "sleep $bound\$" "$TEST_TMP/ps" || :)
+  assert_eq 0 "$left" "sleeps left behind"
+}
+
+test_the_callers_fds_3_and_4_survive_a_bounded_call() {
+  mkdir -p "$TEST_TMP/ok"
+  printf '#!/bin/sh\necho ok\n' > "$TEST_TMP/ok/gh"
+  chmod +x "$TEST_TMP/ok/gh"
+  PATH="$TEST_TMP/ok:$PATH"
+  printf 'one\ntwo\n' > "$TEST_TMP/lines"
+  bounded "exec 3< '$TEST_TMP/lines'; read -r a <&3; gh x > /dev/null; read -r b <&3; echo \"\$a \$b\""
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  assert_eq "one two" "$(cat "$TEST_TMP/out")" "lines read around a bounded call"
+}
