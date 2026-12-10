@@ -1263,6 +1263,22 @@ test_a_cause_that_keeps_coming_back_is_given_up_on_once() {
   assert_eq '[]' "$(state)" "actions after the one comment"
 }
 
+# act_resume labels ready and then posts its marker, so both can share one second: the marker still counts.
+test_a_resume_marker_in_the_same_second_as_its_ready_label_counts() {
+  world
+  issues "$(shin_issue)"
+  stopped_timeline "$(marker_at '{"kind":"resume","n":3}' 2026-11-01T00:00:00Z)" "$(marker_at '{"kind":"stop","cause":"transient"}' 2026-11-02T00:00:00Z)"
+  assert_eq '[{"action":"exhausted","issue":7,"resumes":3,"cause":"transient"}]' "$(state)" "actions"
+}
+
+# A person's own ready relabel after the markers still starts the count over.
+test_a_human_ready_relabel_after_the_markers_resets_the_count() {
+  world
+  issues "$(shin_issue)"
+  stopped_timeline "$(marker_at '{"kind":"resume","n":3}' 2026-11-01T00:00:00Z)" '{"event":"labeled","label":{"name":"ready"},"created_at":"2026-11-01T00:00:00Z"}' "$(marker_at '{"kind":"stop","cause":"transient"}' 2026-11-02T00:00:00Z)"
+  assert_eq '[{"action":"resume","issue":7,"attempt":1,"cause":"transient"}]' "$(state)" "actions"
+}
+
 # A stop that has sat for hours is left alone: its timeline is not even read.
 test_a_stale_stop_is_not_read_or_resumed() {
   world
