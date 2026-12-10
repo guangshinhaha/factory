@@ -1225,6 +1225,9 @@ test_the_same_ship_retry_on_six_fires_posts_exactly_one_comment_and_never_stops_
   acts
   acts
   assert_eq 1 "$(stall_comments)" "comments after 8 identical RETRYs"
+  # One sf-ship per fire: six identical RETRYs is six fires, not fewer. (Anchored: the label's
+  # description also contains "sf-ship", so a bare count_calls sf-ship counts the label call too.)
+  assert_eq 8 "$(count_calls 'sf-ship --repo')" "sf-ship calls over 8 fires"
   assert_eq ready "$(status_of ship)" "ship"
   assert_eq 0 "$(count_calls sf-stop)" "sf-stop calls"
 }
