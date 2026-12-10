@@ -1201,3 +1201,97 @@ test_a_supervised_park_without_a_hold_still_completes_ship() {
   acts
   assert_eq completed "$(status_of ship)" "ship"
 }
+
+# ---- a RETRY that never clears is said once (#196) --------------------------------------------------
+
+stall_comments() { jq -s '[.[] | select(.body | contains("factory:{\"kind\":\"retry-stall\""))] | length' "$GH_SIM/comments.jsonl"; }
+
+test_the_same_ship_retry_on_six_fires_posts_exactly_one_comment_and_never_stops_the_issue() {
+  world
+  to_ship
+  printf 'sf-ship: no committer identity\nRETRY: git committer identity not set\n' > "$TEST_TMP/sf-ship.out"
+  echo 2 > "$TEST_TMP/sf-ship.exit"
+  finish verify "$VERIFIED"
+  i=0
+  while [ "$i" -lt 5 ]; do
+    acts
+    i=$((i + 1))
+  done
+  assert_eq 0 "$(stall_comments)" "comments after 5 identical RETRYs"
+  acts
+  assert_eq 1 "$(stall_comments)" "comments after 6 identical RETRYs"
+  assert_contains "$(cat "$GH_SIM/comments.jsonl")" "git committer identity not set"
+  # More fires say nothing more, and the ship task stays ready: the issue is never stopped.
+  acts
+  acts
+  assert_eq 1 "$(stall_comments)" "comments after 8 identical RETRYs"
+  # One sf-ship per fire: six identical RETRYs is six fires, not fewer. (Anchored: the label's
+  # description also contains "sf-ship", so a bare count_calls sf-ship counts the label call too.)
+  assert_eq 8 "$(count_calls 'sf-ship --repo')" "sf-ship calls over 8 fires"
+  assert_eq ready "$(status_of ship)" "ship"
+  assert_eq 0 "$(count_calls sf-stop)" "sf-stop calls"
+}
+
+test_a_ship_retry_whose_text_changes_between_fires_posts_nothing() {
+  world
+  to_ship
+  echo 2 > "$TEST_TMP/sf-ship.exit"
+  finish verify "$VERIFIED"
+  i=0
+  while [ "$i" -lt 12 ]; do
+    printf 'RETRY: checks pending (%s of 12)\n' "$i" > "$TEST_TMP/sf-ship.out"
+    acts
+    i=$((i + 1))
+  done
+  assert_eq 0 "$(stall_comments)" "comments"
+  assert_eq ready "$(status_of ship)" "ship"
+}
+
+test_a_ship_retry_broken_by_a_different_answer_starts_the_count_again() {
+  world
+  to_ship
+  echo 2 > "$TEST_TMP/sf-ship.exit"
+  printf 'RETRY: checks pending\n' > "$TEST_TMP/sf-ship.out"
+  finish verify "$VERIFIED"
+  i=0
+  while [ "$i" -lt 5 ]; do
+    acts
+    i=$((i + 1))
+  done
+  printf 'RETRY: a different reason\n' > "$TEST_TMP/sf-ship.out"
+  acts
+  printf 'RETRY: checks pending\n' > "$TEST_TMP/sf-ship.out"
+  i=0
+  while [ "$i" -lt 5 ]; do
+    acts
+    i=$((i + 1))
+  done
+  assert_eq 0 "$(stall_comments)" "comments"
+}
+
+test_a_hand_made_retry_label_with_a_leading_zero_does_not_abort_the_fire() {
+  world
+  to_ship
+  printf 'RETRY: checks pending\n' > "$TEST_TMP/sf-ship.out"
+  echo 2 > "$TEST_TMP/sf-ship.exit"
+  finish verify "$VERIFIED"
+  echo "retry-ship:08:$(printf "%s" "RETRY: checks pending" | cksum | cut -d" " -f1)" > "$GH_SIM/labels"
+  acts
+  acts
+  assert_eq ready "$(status_of ship)" "ship"
+}
+
+test_a_backtick_in_the_retry_reason_stays_out_of_the_stall_comment_code_span() {
+  world
+  to_ship
+  printf 'RETRY: fetch failed: `git` said no\n' > "$TEST_TMP/sf-ship.out"
+  echo 2 > "$TEST_TMP/sf-ship.exit"
+  finish verify "$VERIFIED"
+  i=0
+  while [ "$i" -lt 6 ]; do
+    acts
+    i=$((i + 1))
+  done
+  body=$(jq -rs '[.[] | select(.body | contains("retry-stall"))][0].body' "$GH_SIM/comments.jsonl" | head -n 1)
+  assert_eq 2 "$(printf '%s' "$body" | tr -cd '`' | wc -c | tr -d ' ')" "backticks in the first comment line"
+}
