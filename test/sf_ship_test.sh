@@ -1253,6 +1253,7 @@ debrief_entry_pr() {
   mkdir -p docs/solutions
   eval "$1"
   git_q commit -m "docs: debrief entry"
+  git_q checkout -f HEAD
   git_q push -f origin app-7
   HEAD_SHA=$(git rev-parse HEAD)
   pr OPEN false MERGEABLE CLEAN
@@ -1269,13 +1270,15 @@ assert_debrief_held() {
 
 test_debrief_pr_with_a_symlink_to_a_path_outside_docs_solutions_waits_for_the_owner() {
   world auto
-  debrief_entry_pr 'ln -s ../../bin docs/solutions/lnk && git add docs/solutions/lnk'
+  # shellcheck disable=SC2016 # eval'd inside debrief_entry_pr
+  debrief_entry_pr 'git update-index --add --cacheinfo 120000,"$(printf ../../bin | git hash-object -w --stdin)",docs/solutions/lnk'
   assert_debrief_held "is not a regular non-executable file"
 }
 
 test_debrief_pr_with_a_symlink_to_an_absolute_path_waits_for_the_owner() {
   world auto
-  debrief_entry_pr 'ln -s /etc/passwd docs/solutions/lnk && git add docs/solutions/lnk'
+  # shellcheck disable=SC2016 # eval'd inside debrief_entry_pr
+  debrief_entry_pr 'git update-index --add --cacheinfo 120000,"$(printf /etc/passwd | git hash-object -w --stdin)",docs/solutions/lnk'
   assert_debrief_held "is not a regular non-executable file"
 }
 
@@ -1289,7 +1292,8 @@ test_debrief_pr_that_turns_a_note_into_a_symlink_waits_for_the_owner() {
   git_q checkout app-7
   git_q merge --no-edit main
   git_q push origin app-7
-  debrief_entry_pr 'rm docs/solutions/note.md && ln -s ../../bin docs/solutions/note.md && git add docs/solutions/note.md'
+  # shellcheck disable=SC2016 # eval'd inside debrief_entry_pr
+  debrief_entry_pr 'git update-index --cacheinfo 120000,"$(printf ../../bin | git hash-object -w --stdin)",docs/solutions/note.md'
   assert_debrief_held "is not a regular non-executable file"
 }
 
@@ -1302,7 +1306,8 @@ test_debrief_pr_with_a_gitlink_waits_for_the_owner() {
 
 test_debrief_pr_with_an_executable_file_waits_for_the_owner() {
   world auto
-  debrief_entry_pr 'printf "#!/bin/sh\n" > docs/solutions/run.sh && chmod +x docs/solutions/run.sh && git add docs/solutions/run.sh'
+  # shellcheck disable=SC2016 # eval'd inside debrief_entry_pr
+  debrief_entry_pr 'git update-index --add --cacheinfo 100755,"$(printf "#!/bin/sh\\n" | git hash-object -w --stdin)",docs/solutions/run.sh'
   assert_debrief_held "is not a regular non-executable file"
 }
 
