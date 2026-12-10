@@ -127,6 +127,7 @@ echo '[]'
 STUB
   chmod +x "$TEST_TMP/fb/sf-watch" "$TEST_TMP/fb/sf-act" "$TEST_TMP/fb/sf-heartbeat" "$TEST_TMP/fb/sf-triage" "$TEST_TMP/fb/sf-version" "$TEST_TMP/fb/gh"
   T=$(mktemp -d)
+  [ -z "${SUMMARY_JSON:-}" ] || printf '%s\n' "$SUMMARY_JSON" > "$T/summary.json"
   step2_block 3 | FPROMPT=$FPROMPT awk -v repo="$REPO" '
     /^<this fire.s prompt/ { print ENVIRON["FPROMPT"]; next } { gsub(/<repo>/, repo); print }' > "$TEST_TMP/block.sh"
   [ -s "$TEST_TMP/block.sh" ] || fail "no step 4 block in the foreman skill"
@@ -155,6 +156,19 @@ test_step_4_runs_sf_version_and_prints_its_warning_with_the_fires_output() {
   assert_called "sf-version"
   assert_contains "$out" "version: factory plugin 0.9.0 is behind 0.9.2 on main"
   assert_contains "$(cat "$FACTORY_ROOT/skills/foreman/SKILL.md")" 'When step 4 printed a `version:` line, end the line with'
+}
+
+test_step_4_prints_the_idle_line_from_the_state_summary_and_step_8_puts_it_on_the_final_line() {
+  SUMMARY_JSON='{"free":2,"starts":0,"live":0,"checks":0,"acts":0,"idle":"idle 2 of 2 slots: 3 ready issues held. #3 holds 3 and waits on a human (needs-shin)."}'
+  fire_block ''
+  assert_contains "$out" "idle 2 of 2 slots: 3 ready issues held. #3 holds 3 and waits on a human (needs-shin)."
+  assert_contains "$(cat "$FACTORY_ROOT/skills/foreman/SKILL.md")" 'When step 4 printed an `idle ` line, end the line with'
+}
+
+test_step_4_prints_no_idle_line_when_the_summary_has_none() {
+  SUMMARY_JSON='{"free":2,"starts":0,"live":0,"checks":0,"acts":0,"idle":""}'
+  fire_block ''
+  case $out in *"idle "*) fail "an empty idle line was printed: $out" ;; esac
 }
 
 test_a_fire_that_requests_a_dispatch_skips_the_triage_scan_but_still_prints_its_requests() {
