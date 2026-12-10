@@ -32,6 +32,9 @@
 # A build, review, verify or debrief agent that ended with outcome=failure and no report (no
 # escalation names it) gets `retry` once (usage limit: hold), then a stop whose comment carries
 # its last output and how to rerun (#57).
+# A stop whose cause is the machine or a transient failure, not a decision (a missing worktree, an agent
+# that failed twice) says so in its marker (sf-stop --cause). sf-state then asks for `resume` after 30
+# minutes: the issue is labelled ready again, at most 3 times, then one comment and it stays stopped (#184).
 # An issue closed before its Run merged (no debrief or lessons task) gets `abandon`: its workers stopped, open tasks failed.
 # A stop keeps the worktree for triage; a closed issue whose Run is over gets `cleanup`: its
 # worktree and merged branch removed, never a dirty one.
@@ -421,7 +424,20 @@ CONSULT
 # The PR (when the branch has one open) goes to sf-stop so the stop comment can say what it changes.
 stop_now() {
   sn_pr=$(open_pr "$(branch)" 2> /dev/null) || sn_pr=
-  if [ -n "$sn_pr" ]; then sf-stop --repo "$repo" --pr "$sn_pr" "$issue" "$@"; else sf-stop --repo "$repo" "$issue" "$@"; fi
+  set -- "$issue" "$@"
+  # A cause (environment or transient) lets sf-state resume the issue later (#184); no cause is a decision.
+  if [ -n "${stop_cause:-}" ]; then set -- --cause "$stop_cause" "$@"; fi
+  if [ -n "$sn_pr" ]; then set -- --pr "$sn_pr" "$@"; fi
+  sf-stop --repo "$repo" "$@"
+}
+# caused <cause> <command...>: the command's stops carry that cause.
+caused() {
+  stop_cause=$1
+  shift
+  "$@"
+  caused_rc=$?
+  stop_cause=
+  return "$caused_rc"
 }
 
 # give_up <task> <station> <reason>: mark the task failed with a stop result, then sf-stop.
@@ -752,7 +768,7 @@ step_gate() {
 step_ship() {
   pr=$3
   wt=$(branch_wt "$(branch)")
-  [ -n "$wt" ] || { give_up "$2" ship "no worktree on branch $(branch)"; return 1; }
+  [ -n "$wt" ] || { caused environment give_up "$2" ship "no worktree on branch $(branch)"; return 1; }
   stage ship
   rc=0
   (cd "$wt" && sf-ship --repo "$repo" "$issue" "$pr") > "$tmp/ship" || rc=$?
@@ -1041,6 +1057,23 @@ act_abandon() {
   log "#$issue: Run $run abandoned: $2"
 }
 
+# act_resume <attempt> <cause>: the issue was stopped for an environment or transient cause (not a
+# decision) and its hold has passed: label it ready again, and say so. The label goes first, then the
+# marker that carries the attempt count (the new `ready` label opens a new window, so the marker
+# must come after it); sf-state starts the issue from there. A failed marker leaves the count short
+# by one for that attempt only.
+act_resume() {
+  gh issue edit "$issue" -R "$repo" --add-label ready --remove-label needs-shin > /dev/null 2> "$tmp/err" \
+    || { log "#$issue not resumed: labels not changed: $(first "$tmp/err")"; return 1; }
+  printf 'factory: resuming after a %s stop (attempt %s of 3). The issue is ready again.\n\n<!-- factory:{"kind":"resume","n":%s} -->\n' "$2" "$1" "$1" | comment
+}
+
+# act_exhausted <resumes> <cause>: the same cause stopped the issue after every resume. One comment, then it stays needs-shin.
+# shellcheck disable=SC2016 # backticks in the posted text are Markdown
+act_exhausted() {
+  printf 'factory: the stop recurred after %s resumes (cause: %s), so the factory will not resume it again. It stays `needs-shin`: fix the cause, then label the issue ready.\n\n<!-- factory:{"kind":"resume-exhausted"} -->\n' "$1" "$2" | comment
+}
+
 # common_dir <path>: the real path of the git dir the checkout at <path> shares (empty if unreadable).
 common_dir() { (cd "$1" && cd "$(git rev-parse --git-common-dir)" && pwd -P) 2> /dev/null; }
 # act_cleanup <worktree path>: the issue is closed and its Run over: remove the worktree, and its
@@ -1078,13 +1111,13 @@ act_stop() {
       out=$(last_output "$ld")
       orch_worker_stop "$ld" > /dev/null 2>&1 || log "worker of dispatch $ld not stopped"
     fi
-    give_up "$t" "$st" "$reason. Last output: ${out:-none}. To rerun, label the issue ready again."
+    caused transient give_up "$t" "$st" "$reason. Last output: ${out:-none}. To rerun, label the issue ready again."
     return
   fi
   if [ -n "${4:-}" ]; then
     bind "$run" || return 1
     orch_worker_stop "$4" > /dev/null 2>&1 || log "worker of dispatch $4 not stopped"
-    give_up "$t" "$st" "$reason"
+    caused transient give_up "$t" "$st" "$reason"
     return
   fi
   rj=$(result_json "$t")
@@ -1192,7 +1225,7 @@ while [ $pass -lt 4 ]; do
   # the action itself as a_json, so no jq runs per action.
   # shellcheck disable=SC2016 # jq program
   jq -r --arg nlq "'\"\$nl\"'" '[.[] | select(.action != "hold")] as $t | ($t | tojson),
-    ($t[] | . as $a | [["a_issue", .issue], ["a_action", .action], ["a_run", .run], ["a_task", .task], ["a_pr", .pr], ["a_dispatch", .dispatch], ["a_worktree", .worktree], ["a_reason", .reason], ["a_agent_failed", .agent_failed], ["a_json", ($a | tojson)]]
+    ($t[] | . as $a | [["a_issue", .issue], ["a_action", .action], ["a_run", .run], ["a_task", .task], ["a_pr", .pr], ["a_dispatch", .dispatch], ["a_worktree", .worktree], ["a_reason", .reason], ["a_agent_failed", .agent_failed], ["a_attempt", .attempt], ["a_cause", .cause], ["a_resumes", .resumes], ["a_json", ($a | tojson)]]
       | map(.[0] + "=" + ((.[1] // empty | tostring) // "" | @sh | gsub("\n"; $nlq))) | join(" "))' "$tmp/actions" > "$tmp/todo" || exit 1
   exec 3< "$tmp/todo"
   IFS= read -r todo <&3 || todo=''
@@ -1200,7 +1233,7 @@ while [ $pass -lt 4 ]; do
   if [ "$todo" = '[]' ] || [ "$todo" = "$prev" ]; then break; fi
   prev=$todo
   while IFS= read -r a_eval <&3; do
-    a_issue='' a_action='' a_run='' a_task='' a_pr='' a_dispatch='' a_worktree='' a_reason='' a_agent_failed='' a_json=''
+    a_issue='' a_action='' a_run='' a_task='' a_pr='' a_dispatch='' a_worktree='' a_reason='' a_agent_failed='' a_attempt='' a_cause='' a_resumes='' a_json=''
     a_eval=${a_eval%"$cr"}
     eval "$a_eval"
     a=$a_json
@@ -1217,6 +1250,8 @@ while [ $pass -lt 4 ]; do
       cleanup) act_cleanup "$a_worktree" || arc=$? ;;
       abandon) act_abandon "$a_run" "$a_reason" || arc=$? ;;
       stop) act_stop "$a_reason" "$a_run" "$a_task" "$a_dispatch" "$a_agent_failed" || arc=$? ;;
+      resume) act_resume "$a_attempt" "$a_cause" || arc=$? ;;
+      exhausted) act_exhausted "$a_resumes" "$a_cause" || arc=$? ;;
       *) log "unknown action: $a"; arc=1 ;;
     esac
     [ $arc -eq 0 ] || { trace "action failed: $a"; log "action failed: $a"; exit_status=1; }

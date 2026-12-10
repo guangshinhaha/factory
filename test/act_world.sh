@@ -87,7 +87,7 @@ world() {
   open_pr debrief-app-7 ''
 }
 
-issues() { printf '%s\n' "$1" | fixture gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body; }
+issues() { printf '%s\n' "$1" | fixture gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body,updatedAt; }
 prs() { printf '%s\n' "$1" | fixture gh pr list -R "$REPO" --state open --limit 1000 --json number,headRefName,isCrossRepository,statusCheckRollup; }
 timeline() { printf '%s\n' "$1" | fixture gh api "repos/$REPO/issues/7/timeline" --paginate; }
 # open_pr <branch> <number or empty>: sf-act's `gh pr list --head` lookup (the fake skips -q).

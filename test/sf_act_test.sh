@@ -245,6 +245,7 @@ test_worker_stopped_without_reporting_is_nudged_once_then_stopped() {
   assert_eq 1 "$act_status" "sf-act exit status with sf-stop failing"
   assert_eq failed "$(status_of intake)" "intake"
   assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" "worker stopped without reporting, again after a nudge"
+  assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" "--cause transient"
   rm "$TEST_TMP/sf-stop.exit"
   : > "$FAKE_LOG"
   acts
@@ -284,6 +285,7 @@ test_a_station_agent_that_failed_without_reporting_is_retried_once_then_stopped(
   assert_contains "$stop" "review agent ended with outcome=failure and no report, again after a retry"
   assert_contains "$stop" "Codex could not finish this response again."
   assert_contains "$stop" "ready"
+  assert_contains "$stop" "--cause transient"
 }
 
 test_a_station_agent_that_failed_at_a_usage_limit_is_held_not_retried() {
@@ -337,6 +339,41 @@ test_intake_stop_result_stops_with_its_reason() {
   finish intake 'factory-result: {"station":"intake","status":"stop","reason":"no Done when"}' failed
   acts
   assert_called "sf-stop --repo acme/app 7 intake: no Done when"
+}
+
+# ---- an environment or transient stop is resumed (#184) ----------------------------------------------
+
+# stopped_world <comment markers...>: issue 7 stopped (needs-shin) a day ago, touched just now.
+stopped_world() {
+  world
+  issues "[{\"number\":7,\"labels\":[{\"name\":\"needs-shin\"}],\"body\":\"\",\"updatedAt\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}]"
+  sw_tl=$READY_EVENT
+  for sw_m in "$@"; do sw_tl="$sw_tl,$(marker_comment "$sw_m" 2026-11-02T00:00:00Z)"; done
+  timeline "[$sw_tl]"
+  fixture gh issue edit 7 -R "$REPO" --add-label ready --remove-label needs-shin < /dev/null
+}
+
+test_a_transient_stop_is_labelled_ready_again_with_a_counted_marker() {
+  stopped_world '{"kind":"stop","cause":"transient"}'
+  acts
+  assert_called "gh issue edit 7 -R $REPO --add-label ready --remove-label needs-shin"
+  assert_contains "$(posted_of resume)" "resuming after a transient stop (attempt 1 of 3)"
+  assert_contains "$(fake_stdin)" '<!-- factory:{"kind":"resume","n":1} -->'
+}
+
+test_a_stop_for_a_decision_is_left_for_triage() {
+  stopped_world '{"kind":"stop"}'
+  acts
+  assert_eq 0 "$(count_calls 'gh issue edit')" "label edits"
+  assert_eq '' "$(posted_of resume)" "resume comments"
+}
+
+test_a_cause_that_keeps_stopping_the_issue_gets_one_comment_and_no_label_change() {
+  stopped_world '{"kind":"resume","n":3}' '{"kind":"stop","cause":"environment"}'
+  acts
+  assert_eq 0 "$(count_calls 'gh issue edit')" "label edits"
+  assert_contains "$(posted_of resume-exhausted)" "will not resume it again"
+  assert_eq 1 "$(grep -c 'resume-exhausted' "$GH_SIM/comments.jsonl")" "exhausted comments"
 }
 
 # to_ship: review and verify pass; PR 12 is open on app-7 and the ship task is ready.
@@ -402,7 +439,7 @@ test_ship_stop_fails_the_ship_task_and_a_rebase_queues_a_new_review() {
 
 test_sf_state_failing_does_nothing() {
   world
-  fixture gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body < /dev/null
+  fixture gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body,updatedAt < /dev/null
   fixture_exit 1 "HTTP 502"
   act
   assert_eq 1 "$act_status" "sf-act exit status"
@@ -991,7 +1028,7 @@ test_a_round_two_body_only_finding_does_not_stop_the_run() {
 
 test_a_failed_run_leaves_its_reason_where_a_person_looks() {
   world
-  fixture gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body < /dev/null
+  fixture gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body,updatedAt < /dev/null
   fixture_exit 1 "HTTP 502"
   act
   assert_eq 1 "$act_status" "sf-act exit status"

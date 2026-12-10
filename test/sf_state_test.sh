@@ -38,7 +38,7 @@ world() {
   worktrees '[]'
 }
 
-issues() { printf '%s\n' "$1" | fixture gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body; }
+issues() { printf '%s\n' "$1" | fixture gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body,updatedAt; }
 # prs <json>: open PRs; a PR without isCrossRepository is from the repo itself (false).
 prs() { printf '%s\n' "$1" | jq -c 'map(if type == "object" and (has("isCrossRepository") | not) then . + {isCrossRepository: false} else . end)' | prs_raw; }
 # worktrees <json>: the orch_worktree_ps rows.
@@ -338,7 +338,7 @@ test_never_calls_the_search_api() {
   tasks run_a '[{"id":"t9","status":"ready","title":"ship"}]'
   prs '[{"number":41,"headRefName":"x/app-8-y"}]'
   state > /dev/null
-  assert_called "gh issue list -R $REPO --state open --limit 1000 --json number,labels,body"
+  assert_called "gh issue list -R $REPO --state open --limit 1000 --json number,labels,body,updatedAt"
   if grep -Eq -- '--label|--search|search/' "$FAKE_LOG"; then
     fail "search API reached: $(cat "$FAKE_LOG")"
   fi
@@ -346,7 +346,7 @@ test_never_calls_the_search_api() {
 
 test_gh_failure_prints_no_actions_and_exits_non_zero() {
   world
-  fixture_fail gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body
+  fixture_fail gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body,updatedAt
   status=0
   out=$(sf_state "$REPO" 2> "$TEST_TMP/err") || status=$?
   assert_eq 1 "$status" "exit status"
@@ -657,7 +657,7 @@ test_ready_label_event_without_a_time_is_an_error() {
 # instead of the shape check seeing only the last document.
 test_issue_list_with_a_bad_document_before_a_good_one_is_an_error() {
   world
-  printf '{"message":"Bad credentials"}\n[%s]\n' "$(ready_issue_json 7)" | fixture gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body
+  printf '{"message":"Bad credentials"}\n[%s]\n' "$(ready_issue_json 7)" | fixture gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body,updatedAt
   readied 7
   fails_with "sf-state: open issues not listed: gh issue list printed"
 }
@@ -690,7 +690,7 @@ test_task_list_with_a_bad_document_before_a_good_one_is_an_error() {
 # 39: field-level shape of each valid document.
 issue_numbers_fail() {
   world
-  printf '%s\n' "$1" | fixture gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body
+  printf '%s\n' "$1" | fixture gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body,updatedAt
   fails_with "sf-state: open issues not listed: an issue number is not a whole number"
 }
 
@@ -1177,4 +1177,119 @@ test_summary_leaves_out_a_run_waiting_only_on_consult_shin() {
   tasks run_c '[{"id":"c1","status":"dispatched","title":"build"},{"id":"c9","status":"pending","title":"ship","deps":"[\"c1\"]"}]'
   FACTORY_STATE_SUMMARY=$TEST_TMP/summary.json state > /dev/null || fail "sf-state failed"
   assert_eq '2 0 0' "$(jq -r '"\(.live) \(.checks) \(.acts)"' "$TEST_TMP/summary.json" | tr -d '\r')" "with other live work"
+}
+
+# ---- a stop with an environment or transient cause is resumed (#184) --------------------------
+# sf-stop writes the cause into the stop marker. Only a marker from a trusted author that names
+# `environment` or `transient` can resume; every other stop is a decision and waits for triage.
+
+READY_AT='{"event":"labeled","label":{"name":"ready"},"created_at":"2026-11-01T00:00:00Z"}'
+# shin_issue [updatedAt]: issue 7, stopped (needs-shin), as gh lists it; touched just now by default.
+shin_issue() { printf '[{"number":7,"labels":[{"name":"needs-shin"}],"body":"","updatedAt":"%s"}]' "${1:-$(now_utc)}"; }
+# stopped_timeline <comments...>: ready at 11-01, then the comments, then the stop's label swap.
+stopped_timeline() {
+  st_tl=$READY_AT
+  for st_c in "$@"; do st_tl="$st_tl,$st_c"; done
+  timeline 7 "[$st_tl,{\"event\":\"labeled\",\"label\":{\"name\":\"needs-shin\"},\"created_at\":\"2026-11-02T00:00:01Z\"}]"
+}
+# marker_at <json> <time> [author]: a comment ending in that marker.
+marker_at() { printf '{"event":"commented","author_association":"%s","body":"factory: x\\n\\n<!-- factory:%s -->","created_at":"%s"}' "${3:-OWNER}" "$(printf '%s' "$1" | sed 's/"/\\"/g')" "$2"; }
+now_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+test_a_transient_stop_is_resumed_once_its_hold_has_passed() {
+  world
+  issues "$(shin_issue)"
+  stopped_timeline "$(marker_at '{"kind":"stop","cause":"transient"}' 2026-11-02T00:00:00Z)"
+  assert_eq '[{"action":"resume","issue":7,"attempt":1,"cause":"transient"}]' "$(state)" "actions"
+}
+
+test_an_environment_stop_is_resumed_too() {
+  world
+  issues "$(shin_issue)"
+  stopped_timeline "$(marker_at '{"kind":"stop","cause":"environment"}' 2026-11-02T00:00:00Z)"
+  assert_eq '[{"action":"resume","issue":7,"attempt":1,"cause":"environment"}]' "$(state)" "actions"
+}
+
+test_a_stop_still_in_its_hold_is_not_resumed() {
+  world
+  issues "$(shin_issue)"
+  stopped_timeline "$(marker_at '{"kind":"stop","cause":"transient"}' "$(now_utc)")"
+  assert_eq '[]' "$(state)" "actions"
+}
+
+# A review finding, a FAIL, a conflict or a gate refusal is a decision: its stop names no cause.
+test_a_stop_without_a_cause_is_never_resumed() {
+  world
+  issues "$(shin_issue)"
+  stopped_timeline "$(marker_at '{"kind":"stop"}' 2026-11-02T00:00:00Z)"
+  assert_eq '[]' "$(state)" "actions"
+}
+
+test_a_stop_with_an_unknown_cause_is_never_resumed() {
+  world
+  issues "$(shin_issue)"
+  stopped_timeline "$(marker_at '{"kind":"stop","cause":"decision"}' 2026-11-02T00:00:00Z)"
+  assert_eq '[]' "$(state)" "actions"
+}
+
+# Anyone can comment: only a stop marker from OWNER, MEMBER or COLLABORATOR counts.
+test_a_cause_from_an_untrusted_commenter_is_never_resumed() {
+  world
+  issues "$(shin_issue)"
+  stopped_timeline "$(marker_at '{"kind":"stop","cause":"transient"}' 2026-11-02T00:00:00Z NONE)"
+  assert_eq '[]' "$(state)" "actions"
+}
+
+test_an_icebox_issue_is_not_resumed() {
+  world
+  issues '[{"number":7,"labels":[{"name":"needs-shin"},{"name":"icebox"}],"body":""}]'
+  assert_eq '[]' "$(state)" "actions"
+}
+
+# The ready label of a resume starts a new window, so the count rides in the resume marker.
+test_the_attempt_counts_the_resumes_already_made() {
+  world
+  issues "$(shin_issue)"
+  stopped_timeline "$(marker_at '{"kind":"resume","n":2}' 2026-11-01T01:00:00Z)" "$(marker_at '{"kind":"stop","cause":"transient"}' 2026-11-02T00:00:00Z)"
+  assert_eq '[{"action":"resume","issue":7,"attempt":3,"cause":"transient"}]' "$(state)" "actions"
+}
+
+test_a_cause_that_keeps_coming_back_is_given_up_on_once() {
+  world
+  issues "$(shin_issue)"
+  stopped_timeline "$(marker_at '{"kind":"resume","n":3}' 2026-11-01T01:00:00Z)" "$(marker_at '{"kind":"stop","cause":"environment"}' 2026-11-02T00:00:00Z)"
+  assert_eq '[{"action":"exhausted","issue":7,"resumes":3,"cause":"environment"}]' "$(state)" "actions"
+  stopped_timeline "$(marker_at '{"kind":"resume","n":3}' 2026-11-01T01:00:00Z)" "$(marker_at '{"kind":"stop","cause":"environment"}' 2026-11-02T00:00:00Z)" "$(marker_at '{"kind":"resume-exhausted"}' 2026-11-02T00:10:00Z)"
+  assert_eq '[]' "$(state)" "actions after the one comment"
+}
+
+# act_resume labels ready and then posts its marker, so both can share one second: the marker still counts.
+test_a_resume_marker_in_the_same_second_as_its_ready_label_counts() {
+  world
+  issues "$(shin_issue)"
+  stopped_timeline "$(marker_at '{"kind":"resume","n":3}' 2026-11-01T00:00:00Z)" "$(marker_at '{"kind":"stop","cause":"transient"}' 2026-11-02T00:00:00Z)"
+  assert_eq '[{"action":"exhausted","issue":7,"resumes":3,"cause":"transient"}]' "$(state)" "actions"
+}
+
+# A person's own ready relabel after the markers still starts the count over.
+test_a_human_ready_relabel_after_the_markers_resets_the_count() {
+  world
+  issues "$(shin_issue)"
+  stopped_timeline "$(marker_at '{"kind":"resume","n":3}' 2026-11-01T00:00:00Z)" '{"event":"labeled","label":{"name":"ready"},"created_at":"2026-11-01T00:00:00Z"}' "$(marker_at '{"kind":"stop","cause":"transient"}' 2026-11-02T00:00:00Z)"
+  assert_eq '[{"action":"resume","issue":7,"attempt":1,"cause":"transient"}]' "$(state)" "actions"
+}
+
+# A stop that has sat for hours is left alone: its timeline is not even read.
+test_a_stale_stop_is_not_read_or_resumed() {
+  world
+  issues "$(shin_issue 2026-11-02T00:00:00Z)"
+  assert_eq '[]' "$(state)" "actions"
+  assert_eq 0 "$(count_calls 'gh api')" "timeline reads"
+}
+
+test_a_recent_stop_is_read_by_its_issue_update_time() {
+  world
+  issues "$(shin_issue "$(now_utc)")"
+  stopped_timeline "$(marker_at '{"kind":"stop","cause":"transient"}' 2026-11-02T00:00:00Z)"
+  assert_eq '[{"action":"resume","issue":7,"attempt":1,"cause":"transient"}]' "$(state)" "actions"
 }
