@@ -114,7 +114,7 @@ test_jq_lf_keeps_the_exit_status_of_jq() {
 }
 
 test_ask_body_reads_a_pr_clean_from_a_jq_that_ends_lines_in_crlf() {
-  gh() {
+  fake_gh() {
     case "$*" in
       *isCrossRepository*) printf '%s\n' '{"isCrossRepository":false}' ;;
       "pr view"*) printf '%s\n' '{"headRefOid":"abc123","labels":[{"name":"risk:high"}],"files":[{"path":"bin/sf-act"},{"path":"a b"}]}' ;;
@@ -125,6 +125,8 @@ test_ask_body_reads_a_pr_clean_from_a_jq_that_ends_lines_in_crlf() {
     crlf_jq
     me=t
     . "$FACTORY_ROOT/lib/factory.sh"
+    # factory.sh defines its own bounded gh; the stand-in replaces it after the source.
+    gh() { fake_gh "$@"; }
     ask_body_text o/r 5 headline why
   ) || fail "$out"
   case "$out" in *"$(printf '\r')"*) fail "a CR reached the comment body: $out" ;; esac

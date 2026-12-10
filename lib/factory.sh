@@ -13,6 +13,86 @@ usage_error() {
   exit 2
 }
 
+# A time bound for gh, for macOS, which has no `timeout` command. Sourced with the rest of lib/factory.sh.
+# A hung gh call (a paginated read that never ends) would otherwise hold a foreman fire, and every
+# fire behind it, for as long as the hang lasts.
+#
+# run_bounded <seconds> <command...>: run the command with stdin, stdout and stderr as they are;
+# after <seconds> it is sent TERM and run_bounded returns 124 with a line on stderr. Any other exit
+# status is the command's own. POSIX sh only: a background watcher, no `timeout`.
+run_bounded() {
+  rb_s=$1
+  shift
+  case $rb_s in
+    '' | *[!0-9]*)
+      "$@"
+      return
+      ;;
+  esac
+  # An asynchronous command's stdin is /dev/null (dash applies that after an explicit `<&0`), so the
+  # caller's stdin goes through a spare fd, which the fork inherits, for a piped body to arrive. The
+  # spare is the first of 9..5 the caller has not opened (sf-act uses 3 and 4), and only it is closed.
+  # A closed stdin stays closed: `exec N<&0` on it would kill the script under dash.
+  rb_fd=
+  for rb_try in 9 8 7 6 5; do
+    if ! (eval ": <&$rb_try") 2> /dev/null; then
+      rb_fd=$rb_try
+      break
+    fi
+  done
+  if [ -n "$rb_fd" ] && (eval "exec $rb_fd<&0") 2> /dev/null; then
+    eval "exec $rb_fd<&0"
+    eval '"$@" <&'$rb_fd' '$rb_fd'<&- &'
+    rb_pid=$!
+    eval "exec $rb_fd<&-"
+  else
+    "$@" < /dev/null &
+    rb_pid=$!
+  fi
+  # The watcher counts the bound in one-second sleeps, each its own background process, so TERM from
+  # the caller (the command ended first) kills the sleep in progress and none outlives the call. It
+  # also ends within a second if the caller itself is gone. Fired, it TERMs the command and exits 97,
+  # which tells a timeout from a command that exits 143 on its own.
+  rb_ppid=$$
+  {
+    rb_term=
+    rb_sleep=
+    rb_n=0
+    trap 'rb_term=1; [ -z "$rb_sleep" ] || kill "$rb_sleep"' TERM
+    while [ "$rb_n" -lt "$rb_s" ]; do
+      sleep 1 &
+      rb_sleep=$!
+      [ -z "$rb_term" ] || kill "$rb_sleep"
+      wait "$rb_sleep"
+      [ -z "$rb_term" ] || exit 0
+      kill -0 "$rb_ppid" || exit 0
+      rb_n=$((rb_n + 1))
+    done
+    kill "$rb_pid"
+    exit 97
+  } > /dev/null 2>&1 &
+  rb_watch=$!
+  rb_rc=0
+  wait "$rb_pid" 2> /dev/null || rb_rc=$?
+  kill "$rb_watch" > /dev/null 2>&1 || :
+  rb_wrc=0
+  wait "$rb_watch" > /dev/null 2>&1 || rb_wrc=$?
+  if [ "$rb_rc" -eq 143 ] && [ "$rb_wrc" -eq 97 ]; then
+    echo "timed out after ${rb_s}s: $*" >&2
+    return 124
+  fi
+  return "$rb_rc"
+}
+
+# gh: the real gh, bounded by SF_GH_TIMEOUT seconds (default 120; 0 turns the bound off).
+gh() {
+  if [ "${SF_GH_TIMEOUT:-120}" = 0 ]; then
+    command gh "$@"
+  else
+    run_bounded "${SF_GH_TIMEOUT:-120}" command gh "$@"
+  fi
+}
+
 # On Windows git-bash jq ends every output line with CRLF. cr and nl serve the readers below;
 # strip_cr <var> turns CRLF into LF in the variable (and drops one CR left at its end, where
 # $(...) took the LF), with parameter expansion only: no fork. A CR that jq printed before a
