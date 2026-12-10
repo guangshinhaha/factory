@@ -1,0 +1,267 @@
+#!/bin/sh
+# sf-watch: the foreman's stall watchdog (#207). Work that stopped moving is fixed when a safe fix
+# exists and reported when not, so a pattern like six PRs sitting open for days is noticed by the
+# factory and not by a person. The foreman runs it right after sf-act, from the repo's main checkout.
+# Usage: sf-watch [--repo owner/repo]
+#
+# Every `ready` issue is looked at, and only those: a stopped (`needs-shin`) issue is waiting for a
+# person, whatever its PR is doing. "Stalled" is no movement for SF_WATCH_STALL_SECS (default 3600):
+# the PR's updatedAt, or the issue's own when it has no PR. Per class:
+#   merge  non-draft PR, checks green, PASS verdict at its head: run sf-ship (the pinned merge, and the
+#          only merge there is: every merge rule is inside it, so a PR the rules reserve for the owner
+#          answers PARKED and is only reported). Says what sf-ship answered, once per head.
+#   ci     a failed run at the head: a transient-looking failure (network, runner) gets one rerun,
+#          the attempt count on GitHub records it; a real one, or one that failed again, is reported.
+#   draft  a draft PR with a PASS verdict at its head (the work is finished): marked ready, and CI is
+#          started when no run exists for the head.
+#   idle   a ready issue with no PR, a free slot, and a start or hold from sf-state that has not
+#          moved it: the reason is posted.
+# A ship RETRY that never clears is #196's retry-stall; a merge report here stays quiet when that
+# marker is on the issue.
+#
+# State is GitHub's: each action leaves one `stall` marker comment on the issue (class, head, action,
+# age), written before the action it guards (rerun, ready) so a failure is never repeated, and read
+# back from trusted comments. The first time a class appears the repo gets one issue, `foreman stall:
+# <class>`, so a stall becomes a bug report. Once a day the foreman's own issue `factory: daily
+# status` gets one line: merged today, median open-to-merge, stalled now.
+# Everything is best effort: a failed read or write is logged and the fire goes on. Exit 0; 2: bad arguments.
+set -u
+
+me=sf-watch
+bindir=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=lib/factory.sh
+. "$bindir/../lib/factory.sh"
+
+repo=
+if [ "${1:-}" = --repo ]; then
+  [ $# -ge 2 ] || usage_error "--repo needs owner/repo"
+  repo=$2
+  shift 2
+fi
+[ $# -eq 0 ] || usage_error "usage: sf-watch [--repo owner/repo]"
+need_jq
+repo=$(resolve_repo "$repo") || exit 2
+name=${repo#*/}
+secs=${SF_WATCH_STALL_SECS:-3600}
+is_number "$secs" || usage_error "SF_WATCH_STALL_SECS [$secs] is not a whole number of seconds"
+main=$(pwd)
+daily_title='factory: daily status'
+# Failure text that a rerun can fix: the network, the runner, a service answering 5xx.
+FLAKY_RE='connection reset|connection refused|connection timed out|econnreset|etimedout|recv failure|could not resolve|temporary failure|tls handshake|rate limit|service unavailable|bad gateway|runner has received a shutdown|lost communication'
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/sf-watch.XXXXXX") || die "temp dir not created"
+trap 'rm -rf "$tmp"' EXIT
+: > "$tmp/stalled"
+
+log() { echo "$me: $*" >&2; }
+first() { sed -n '1{s/[[:space:]]*$//;p;}' "$1"; }
+# dur <seconds>: 2h 30m.
+dur() { printf '%sh %sm' "$(($1 / 3600))" "$(($1 % 3600 / 60))"; }
+branch_wt() {
+  git -C "$main" worktree list --porcelain 2> /dev/null | awk -v ref="refs/heads/$1" '/^worktree / { w = substr($0, 10) } $0 == "branch " ref { print w; exit }'
+}
+
+# ---- reads ---------------------------------------------------------------------------------------
+
+now=$(jq -n 'now | floor') || die "clock not read"
+now=${now%"$cr"}
+gh pr list -R "$repo" --state open --json number,headRefName,headRefOid,isDraft,isCrossRepository,updatedAt,statusCheckRollup > "$tmp/prs.json" 2> "$tmp/err" \
+  || { log "open PRs not listed: $(first "$tmp/err")"; exit 0; }
+gh issue list -R "$repo" --state open --label ready --limit 100 --json number,updatedAt > "$tmp/ready.json" 2> "$tmp/err" \
+  || { log "ready issues not listed: $(first "$tmp/err")"; exit 0; }
+
+# titles: every issue's number and title, read once (the root cause issues and the daily issue).
+titles_read=0
+titles() {
+  [ "$titles_read" = 0 ] || return 0
+  gh issue list -R "$repo" --state all --limit 200 --json number,title > "$tmp/titles.json" 2> "$tmp/err" \
+    || { log "issue titles not listed: $(first "$tmp/err")"; return 1; }
+  titles_read=1
+}
+
+# note_stalled <issue> <class>: it is stalled now, for the daily line.
+note_stalled() { printf '#%s %s\n' "$1" "$2" >> "$tmp/stalled"; }
+
+# ---- recording -----------------------------------------------------------------------------------
+
+# post_stall <issue> <class> <head> <action> <age> <text>: one comment with the stall marker, unless the
+# same class, head and action is already marked on the issue (returns 1: nothing posted). The first
+# marker of a class also files the class's root cause issue.
+post_stall() {
+  ps_marks=$(markers_since_ready "$repo" "$1") || { log "#$1: stall not recorded: timeline not read"; return 1; }
+  if printf '%s\n' "$ps_marks" | jq -e --arg c "$2" --arg h "$3" --arg a "$4" 'any(.[]; .kind == "stall" and .class == $c and .head == $h and .action == $a)' > /dev/null 2>&1; then return 1; fi
+  if [ "$4" = reported ] && [ "$2" = merge ] && printf '%s\n' "$ps_marks" | jq -e 'any(.[]; .kind == "retry-stall")' > /dev/null 2>&1; then return 1; fi
+  ps_m=$(jq -cn --arg c "$2" --arg h "$3" --arg a "$4" --argjson age "$5" '{kind: "stall", class: $c, head: $h, action: $a, age: $age}') || return 1
+  printf 'factory: stall watchdog: %s\n\n<!-- factory:%s -->\n' "$6" "${ps_m%"$cr"}" \
+    | gh issue comment "$1" -R "$repo" --body-file - > /dev/null 2> "$tmp/err" \
+    || { log "#$1: stall comment not posted: $(first "$tmp/err")"; return 1; }
+  root_issue "$2" "$1"
+  return 0
+}
+
+# shellcheck disable=SC2016 # backticks in the filed text are Markdown
+# root_issue <class> <issue>: the first time a class is seen, one issue for a person or a station to fix its cause.
+root_issue() {
+  titles || return 0
+  ri_t="foreman stall: $1"
+  if jq -e --arg t "$ri_t" 'any(.[]; .title | startswith($t))' "$tmp/titles.json" > /dev/null 2>&1; then return 0; fi
+  printf 'The foreman'"'"'s stall watchdog found a `%s` stall for the first time, on #%s: work that stopped moving for over an hour. Find why it stalled and fix the cause, so the next one does not need the watchdog. The stall comment on the issue says what the watchdog did.\n\nFiled by the factory (sf-watch, #207).\n' "$1" "$2" \
+    | gh issue create -R "$repo" --title "$ri_t" --body-file - > /dev/null 2> "$tmp/err" \
+    || { log "issue $ri_t not filed: $(first "$tmp/err")"; return 0; }
+  jq -c --arg t "$ri_t" '. + [{number: 0, title: $t}]' "$tmp/titles.json" > "$tmp/titles.new" && mv "$tmp/titles.new" "$tmp/titles.json"
+}
+
+# ---- classes -------------------------------------------------------------------------------------
+
+# verdict_at_head <worktree> <pr>: the PR has a PASS verdict at its head (the gate runs in the PR's worktree).
+verdict_at_head() { (cd "$1" && gantry-verdict-check --pr "$2" --repo "$repo" --no-label) > /dev/null 2>&1; }
+
+# watch_merge <issue> <pr> <head> <branch> <age>
+watch_merge() {
+  wm_wt=$(branch_wt "$4")
+  [ -n "$wm_wt" ] || return 0
+  verdict_at_head "$wm_wt" "$2" || return 0
+  note_stalled "$1" merge
+  (cd "$wm_wt" && sh "$bindir/sf-ship" --repo "$repo" "$1" "$2") > "$tmp/ship" 2> /dev/null || :
+  wm_last=$(awk 'NF { l = $0 } END { print l }' "$tmp/ship")
+  wm_prev=$(awk 'NF { p = l; l = $0 } END { print p }' "$tmp/ship")
+  wm_for="PR #$2 was green and verified at its head for $(dur "$5") without merging."
+  case "$wm_last" in
+    MERGED*) post_stall "$1" merge "$3" merged "$5" "$wm_for The watchdog ran the pinned merge and it merged." ;;
+    PARKED*) post_stall "$1" merge "$3" parked "$5" "$wm_for The merge rules hold it for the owner (${wm_prev:+$(consult_text "$wm_prev"); }see the comment sf-ship left); the watchdog does not merge it." ;;
+    STOPPED*) post_stall "$1" merge "$3" stopped "$5" "$wm_for sf-ship stopped the issue: $(consult_text "${wm_last#STOPPED: }")" ;;
+    REREVIEW*) post_stall "$1" merge "$3" rebased "$5" "$wm_for sf-ship rebased it; review and verify run again." ;;
+    *) post_stall "$1" merge "$3" reported "$5" "$wm_for sf-ship answered \`$(consult_text "$wm_last" | tr -d '`')\` and the issue stays ready; the next fire tries again." ;;
+  esac
+}
+
+# consult_text <text>: untrusted text made inert and cut to 300 bytes.
+consult_text() { printf '%s' "$1" | cut -c1-300 | { read -r ct_l || :; defuse "$ct_l"; }; }
+
+# watch_ci <issue> <pr> <head> <age>
+watch_ci() {
+  gh run list -R "$repo" --commit "$3" --json databaseId,attempt,conclusion > "$tmp/runs.json" 2> "$tmp/err" \
+    || { log "#$1: runs of $3 not listed: $(first "$tmp/err")"; return 0; }
+  wc_id=$(jq -r '[.[] | select(.conclusion == "failure")][0] | .databaseId // empty' "$tmp/runs.json" 2> /dev/null)
+  wc_id=${wc_id%"$cr"}
+  [ -n "$wc_id" ] || return 0
+  note_stalled "$1" ci
+  wc_att=$(jq -r --argjson id "$wc_id" '.[] | select(.databaseId == $id) | .attempt // 1' "$tmp/runs.json" 2> /dev/null)
+  wc_att=${wc_att%"$cr"}
+  wc_for="PR #$2 has had red CI at its head for $(dur "$4")."
+  if [ "${wc_att:-1}" -gt 1 ]; then
+    post_stall "$1" ci "$3" reported "$4" "$wc_for The failed run was already rerun once and failed again, so it is not rerun: a person or a build station has to look."
+    return 0
+  fi
+  gh run view "$wc_id" -R "$repo" --log-failed 2> /dev/null | tail -n 300 > "$tmp/log"
+  if grep -Eiq "$FLAKY_RE" "$tmp/log"; then
+    # Marker first: a rerun that fails after it is not tried again, one that is tried twice would not be "once".
+    post_stall "$1" ci "$3" rerun "$4" "$wc_for The failure looks transient (network or runner), so the failed jobs of run $wc_id were rerun once." || return 0
+    gh run rerun "$wc_id" -R "$repo" --failed > /dev/null 2> "$tmp/err" || log "#$1: run $wc_id not rerun: $(first "$tmp/err")"
+  else
+    post_stall "$1" ci "$3" reported "$4" "$wc_for The failure does not look transient, so it was not rerun: it needs a fix, not another run."
+  fi
+}
+
+# watch_draft <issue> <pr> <head> <branch> <age>
+watch_draft() {
+  wd_wt=$(branch_wt "$4")
+  [ -n "$wd_wt" ] || return 0
+  verdict_at_head "$wd_wt" "$2" || return 0
+  note_stalled "$1" draft
+  post_stall "$1" draft "$3" ready "$5" "PR #$2 was a draft with finished work (PASS verdict at its head) for $(dur "$5"), so it was marked ready for review." || return 0
+  gh pr ready "$2" -R "$repo" > /dev/null 2> "$tmp/err" || { log "#$1: PR $2 not marked ready: $(first "$tmp/err")"; return 0; }
+  gh run list -R "$repo" --commit "$3" --json databaseId > "$tmp/runs.json" 2> "$tmp/err" || { log "#$1: runs of $3 not listed: $(first "$tmp/err")"; return 0; }
+  if [ "$(jq -r 'length' "$tmp/runs.json" 2> /dev/null | tr -d '\r')" = 0 ]; then
+    gh workflow run ci.yml -R "$repo" --ref "$4" > /dev/null 2> "$tmp/err" || log "#$1: CI not started on $4: $(first "$tmp/err")"
+  fi
+}
+
+# watch_idle <issue> <age>: a ready issue with no PR that sf-state would start or hold, with a slot free.
+state_read=0
+watch_idle() {
+  if [ "$state_read" = 0 ]; then
+    state_read=1
+    FACTORY_STATE_SUMMARY=$tmp/summary.json sh "$bindir/sf-state" "$repo" > "$tmp/state.json" 2> "$tmp/err" \
+      || { log "idle issues not checked: sf-state: $(first "$tmp/err")"; : > "$tmp/state.json"; }
+  fi
+  [ -s "$tmp/state.json" ] || return 0
+  [ "$(jq -r '.free // 0' "$tmp/summary.json" 2> /dev/null | tr -d '\r')" -gt 0 ] 2> /dev/null || return 0
+  wi_reason=$(jq -r --argjson n "$1" '[.[] | select(.issue == $n)][0] | if . == null then empty
+      elif .action == "hold" then .reason elif .action == "start" then "sf-state lists a start for it, but nothing has started it" else empty end' "$tmp/state.json" 2> /dev/null)
+  wi_reason=${wi_reason%"$cr"}
+  [ -n "$wi_reason" ] || return 0
+  note_stalled "$1" idle
+  post_stall "$1" idle '' reported "$2" "#$1 has been ready for $(dur "$2") with a free slot and no run started: $(consult_text "$wi_reason")."
+}
+
+# ---- the pass ------------------------------------------------------------------------------------
+
+jq -r '.[] | "\(.number) \(.updatedAt)"' "$tmp/ready.json" | tr -d '\r' > "$tmp/ready.lines" || :
+while IFS=' ' read -r n upd <&3; do
+  is_number "$n" || continue
+  pr_line=$(jq -r --arg name "$name" --argjson n "$n" --argjson now "$now" '
+    [.[] | select(.isCrossRepository == false and (.headRefName == "\($name)-\($n)" or (.headRefName | startswith("\($name)-\($n)-"))))][0]
+    | if . == null then empty else
+      ((.statusCheckRollup // []) as $c
+       | (if any($c[]; ((.conclusion // "") | IN("FAILURE", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE")) or ((.state // "") | IN("FAILURE", "ERROR"))) then "red"
+          elif any($c[]; ((.status // "COMPLETED") != "COMPLETED") or ((.state // "") | IN("PENDING", "EXPECTED"))) then "pending"
+          elif ($c | length) == 0 then "none" else "green" end)) as $s
+      | [.number, .headRefOid, .isDraft, .headRefName, $s, ($now - (.updatedAt | fromdateiso8601 | floor))] | @tsv end' "$tmp/prs.json" 2> /dev/null | tr -d '\r')
+  if [ -n "$pr_line" ]; then
+    IFS='	' read -r p head draft branch checks age <<EOF
+$pr_line
+EOF
+    [ "$age" -ge "$secs" ] 2> /dev/null || continue
+    if [ "$draft" = true ]; then
+      watch_draft "$n" "$p" "$head" "$branch" "$age"
+    else
+      case $checks in
+        green) watch_merge "$n" "$p" "$head" "$branch" "$age" ;;
+        red) watch_ci "$n" "$p" "$head" "$age" ;;
+      esac
+    fi
+  else
+    iage=$(jq -rn --arg u "$upd" --argjson now "$now" '$now - ($u | fromdateiso8601)' 2> /dev/null | tr -d '\r')
+    [ "${iage:-0}" -ge "$secs" ] 2> /dev/null || continue
+    watch_idle "$n" "$iage"
+  fi
+done 3< "$tmp/ready.lines"
+
+# ---- the daily line ------------------------------------------------------------------------------
+
+daily() {
+  d_today=$(jq -nr 'now | todate[0:10]') || return 0
+  d_today=${d_today%"$cr"}
+  titles || return 0
+  d_n=$(jq -r --arg t "$daily_title" '[.[] | select(.title == $t)][0].number // empty' "$tmp/titles.json" | tr -d '\r')
+  if [ -z "$d_n" ]; then
+    d_url=$(printf 'One line a day from the foreman'"'"'s stall watchdog: what merged, how long it took, what is stalled. Nothing to build here.\n\nFiled by the factory (sf-watch, #207).\n' \
+      | gh issue create -R "$repo" --title "$daily_title" --body-file - 2> "$tmp/err") || { log "daily issue not created: $(first "$tmp/err")"; return 0; }
+    d_n=${d_url##*/}
+    is_number "$d_n" || { log "daily issue not created: no issue number in [$d_url]"; return 0; }
+  fi
+  gh api "repos/$repo/issues/$d_n/comments" --paginate > "$tmp/dc.json" 2> "$tmp/err" || { log "daily comments not read: $(first "$tmp/err")"; return 0; }
+  if jq -s -e --arg d "$d_today" '
+      if length > 0 and all(.[]; type == "array") then add else [] end
+      | any(.[]; ((.author_association // "") as $a | ["OWNER", "MEMBER", "COLLABORATOR"] | index($a))
+          and ((.body // "") | split("\n") | map(rtrimstr("\r") | select(test("\\S"))) | last // "" | test("^<!-- factory:\\{.*\"kind\":\"daily\".*\"day\":\"" + $d + "\".*\\} -->$")))' "$tmp/dc.json" > /dev/null 2>&1; then
+    return 0
+  fi
+  gh pr list -R "$repo" --state merged --limit 200 --json number,createdAt,mergedAt > "$tmp/merged.json" 2> "$tmp/err" || { log "merged PRs not listed: $(first "$tmp/err")"; return 0; }
+  d_stats=$(jq -r --arg d "$d_today" '
+    [.[] | select((.mergedAt // "")[0:10] == $d) | (.mergedAt | fromdateiso8601) - (.createdAt | fromdateiso8601)] | sort as $s
+    | ($s | length) as $n
+    | [$n, (if $n == 0 then "" else (if $n % 2 == 1 then $s[($n - 1) / 2] else ($s[$n / 2 - 1] + $s[$n / 2]) / 2 end | floor) end)] | @tsv' "$tmp/merged.json" 2> /dev/null | tr -d '\r') || return 0
+  IFS='	' read -r d_count d_med <<EOF
+$d_stats
+EOF
+  [ -n "$d_count" ] || { log "daily line not built: merged PRs not read"; return 0; }
+  if [ -n "$d_med" ]; then d_medtxt=$(dur "$d_med"); else d_medtxt='n/a'; fi
+  d_stalled=$(paste -sd ',' "$tmp/stalled" | sed 's/,/, /g')
+  d_m=$(jq -cn --arg d "$d_today" '{kind: "daily", day: $d}') || return 0
+  printf 'factory %s: merged today: %s; median open-to-merge: %s; stalled now: %s.\n\n<!-- factory:%s -->\n' "$d_today" "$d_count" "$d_medtxt" "${d_stalled:-none}" "${d_m%"$cr"}" \
+    | gh issue comment "$d_n" -R "$repo" --body-file - > /dev/null 2> "$tmp/err" || log "daily line not posted: $(first "$tmp/err")"
+}
+daily
+exit 0

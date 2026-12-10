@@ -101,6 +101,10 @@ fire_block() {
 echo "sf-act \$*" >> "\$FAKE_LOG"
 [ -z '$1' ] || printf '%s\n' '$1' >> "\$FACTORY_T3_REQUESTS"
 STUB
+  cat > "$TEST_TMP/fb/sf-watch" <<'STUB'
+#!/bin/sh
+echo "sf-watch $*" >> "$FAKE_LOG"
+STUB
   cat > "$TEST_TMP/fb/sf-heartbeat" <<'STUB'
 #!/bin/sh
 cat > /dev/null
@@ -121,7 +125,7 @@ STUB
 echo "gh $*" >> "$FAKE_LOG"
 echo '[]'
 STUB
-  chmod +x "$TEST_TMP/fb/sf-act" "$TEST_TMP/fb/sf-heartbeat" "$TEST_TMP/fb/sf-triage" "$TEST_TMP/fb/sf-version" "$TEST_TMP/fb/gh"
+  chmod +x "$TEST_TMP/fb/sf-watch" "$TEST_TMP/fb/sf-act" "$TEST_TMP/fb/sf-heartbeat" "$TEST_TMP/fb/sf-triage" "$TEST_TMP/fb/sf-version" "$TEST_TMP/fb/gh"
   T=$(mktemp -d)
   step2_block 3 | FPROMPT=$FPROMPT awk -v repo="$REPO" '
     /^<this fire.s prompt/ { print ENVIRON["FPROMPT"]; next } { gsub(/<repo>/, repo); print }' > "$TEST_TMP/block.sh"
@@ -139,6 +143,7 @@ test_an_idle_fires_step_4_command_prints_the_prs_and_the_triage_scan_and_removes
   assert_contains "$out" '--- triage'
   assert_contains "$out" '{"send":false}'
   assert_called "sf-act --repo $REPO"
+  assert_called "sf-watch --repo $REPO"
   assert_called "gh pr list -R $REPO --state open --json number,url,headRefName"
   assert_called "sf-triage $REPO"
   [ ! -e "$T" ] || fail "$T was not removed"
