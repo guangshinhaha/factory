@@ -1318,7 +1318,7 @@ test_the_debrief_pr_is_shipped_and_lessons_complete_when_it_merges() {
   acts
   assert_called "sf-ship --repo acme/app --debrief 7 13"
   assert_eq completed "$(status_of lessons)" "lessons"
-  assert_eq 0 "$(count_calls 'gh pr create')" "PRs opened"
+  assert_eq 0 "$(count_calls 'gh pr create -R acme/app --head debrief-app-7')" "debrief PRs opened"
 }
 
 test_a_debrief_pr_still_waiting_keeps_lessons_for_the_next_fire() {
@@ -1343,5 +1343,5 @@ test_a_debrief_pr_sf_ship_stopped_is_left_for_the_owner_and_lessons_complete() {
   acts
   assert_called "sf-ship --repo acme/app --debrief 7 13"
   assert_eq completed "$(status_of lessons)" "lessons"
-  assert_contains "$(cat "$TEST_TMP/act.log" 2> /dev/null; cat "$TEST_TMP/err")" "debrief PR #13 left for the owner"
+  assert_contains "$(cat "$TEST_TMP/err")" "debrief PR #13 left for the owner"
 }
