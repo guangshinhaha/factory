@@ -271,6 +271,16 @@ merge_hold() {
   if [ -n "$debrief" ] && awk -F '\t' '$2 !~ /^docs\/solutions\// { found = 1 } END { exit !found }' "$tmp/changed"; then
     hold="the debrief PR changes paths outside docs/solutions/" && return 0
   fi
+  # ... and only as regular, non-executable files added or modified: a symlink, gitlink, type change,
+  # deletion or mode change could reach outside the notes. Raw lines are `:<old mode> <new mode> ... <status>`.
+  if [ -n "$debrief" ]; then
+    [ -s "$tmp/changed" ] || { hold="the debrief PR changes nothing, so there is nothing to merge" && return 0; }
+    git -c core.quotePath=false diff --raw --no-renames "$fork" "$start_head" > "$tmp/raw" \
+      || retry "file modes of $start_head not listed (git diff --raw failed)"
+    odd=$(awk -F '\t' '{ split($1, f, " "); st = f[5]
+      if (!((st == "A" && f[1] == ":000000" && f[2] == "100644") || (st == "M" && f[1] == ":100644" && f[2] == "100644"))) print $2 }' "$tmp/raw" | head -1)
+    [ -z "$odd" ] || { hold="the debrief PR changes $odd, which is not a regular non-executable file added or modified" && return 0; }
+  fi
   [ -s "$bindir/../lib/merge-gates" ] || { hold="the factory's gate list (lib/merge-gates) is missing" && return 0; }
   cat "$bindir/../lib/merge-gates" > "$tmp/gates"
   listed=$(git ls-tree "origin/$base" -- .github/factory-merge-gates) || retry ".github/factory-merge-gates on $base not read"

@@ -1247,6 +1247,71 @@ test_debrief_pr_that_touches_anything_outside_docs_solutions_waits_for_the_owner
   assert_contains "$(fake_stdin)" "the debrief PR changes paths outside docs/solutions/"
 }
 
+# debrief_entry_pr <setup>: app-7's only change is what <setup> (a shell command) does under docs/solutions/.
+debrief_entry_pr() {
+  git rm -q feature.txt
+  mkdir -p docs/solutions
+  eval "$1"
+  git_q commit -m "docs: debrief entry"
+  git_q push -f origin app-7
+  HEAD_SHA=$(git rev-parse HEAD)
+  pr OPEN false MERGEABLE CLEAN
+}
+
+# assert_debrief_held <reason>: parked, nothing merged, and the one-line reason said.
+assert_debrief_held() {
+  ship_debrief_status
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  assert_eq PARKED "$(last_line)" "result"
+  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
+  assert_contains "$(fake_stdin)" "$1"
+}
+
+test_debrief_pr_with_a_symlink_to_a_path_outside_docs_solutions_waits_for_the_owner() {
+  world auto
+  debrief_entry_pr 'ln -s ../../bin docs/solutions/lnk && git add docs/solutions/lnk'
+  assert_debrief_held "is not a regular non-executable file"
+}
+
+test_debrief_pr_with_a_symlink_to_an_absolute_path_waits_for_the_owner() {
+  world auto
+  debrief_entry_pr 'ln -s /etc/passwd docs/solutions/lnk && git add docs/solutions/lnk'
+  assert_debrief_held "is not a regular non-executable file"
+}
+
+test_debrief_pr_that_turns_a_note_into_a_symlink_waits_for_the_owner() {
+  world auto
+  # The note is already on main, so the PR only changes its type.
+  git_q checkout main
+  mkdir -p docs/solutions
+  commit docs/solutions/note.md note
+  git_q push origin main
+  git_q checkout app-7
+  git_q merge --no-edit main
+  git_q push origin app-7
+  debrief_entry_pr 'rm docs/solutions/note.md && ln -s ../../bin docs/solutions/note.md && git add docs/solutions/note.md'
+  assert_debrief_held "is not a regular non-executable file"
+}
+
+test_debrief_pr_with_a_gitlink_waits_for_the_owner() {
+  world auto
+  # shellcheck disable=SC2016 # the setup is eval'd inside debrief_entry_pr, so it expands there
+  debrief_entry_pr 'git update-index --add --cacheinfo 160000,"$(git rev-parse HEAD)",docs/solutions/sub && mkdir docs/solutions/sub'
+  assert_debrief_held "is not a regular non-executable file"
+}
+
+test_debrief_pr_with_an_executable_file_waits_for_the_owner() {
+  world auto
+  debrief_entry_pr 'printf "#!/bin/sh\n" > docs/solutions/run.sh && chmod +x docs/solutions/run.sh && git add docs/solutions/run.sh'
+  assert_debrief_held "is not a regular non-executable file"
+}
+
+test_debrief_pr_with_no_net_change_waits_for_the_owner() {
+  world auto
+  debrief_entry_pr ':'
+  assert_debrief_held "the debrief PR changes nothing"
+}
+
 test_debrief_pr_in_supervised_mode_is_left_ready_for_the_owner() {
   world supervised
   docs_only_pr
