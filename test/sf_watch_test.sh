@@ -4,7 +4,7 @@
 # is acme/app; a real git repo with a worktree on branch app-7 stands in for the factory's checkout.
 
 REPO=acme/app
-HEAD7=aaaaaaa1111111111111111111111111111111aa
+HEAD7=
 PRQ=number,headRefName,headRefOid,isDraft,isCrossRepository,updatedAt,statusCheckRollup
 
 # ago <seconds>: the UTC time that long ago.
@@ -19,11 +19,16 @@ world() {
   cp "$FACTORY_ROOT/bin/sf-watch" "$TEST_TMP/plugin/bin/"
   cp "$FACTORY_ROOT/lib/factory.sh" "$TEST_TMP/plugin/lib/"
   git_world
+  HEAD7=$(git -C "$TEST_TMP/wt7" rev-parse HEAD)
   ship_says 'MERGED abc123' 0
   state_says '[]' 2
   prs '[]'
   ready '[]'
-  all_issues '[{"number":99,"title":"factory: daily status"},{"number":50,"title":"foreman stall: merge"},{"number":51,"title":"foreman stall: draft"},{"number":52,"title":"foreman stall: ci"},{"number":53,"title":"foreman stall: idle"}]'
+  known_issue 'factory: daily status' 99
+  known_issue 'foreman stall: merge' 50
+  known_issue 'foreman stall: draft' 51
+  known_issue 'foreman stall: ci' 52
+  known_issue 'foreman stall: idle' 53
   daily_comments "[$(daily_marker "$(today)")]"
   merged_prs '[]'
   cd "$TEST_TMP/main" || fail "main checkout not entered"
@@ -51,8 +56,10 @@ state_says() {
 }
 
 prs() { printf '%s\n' "$1" | fixture gh pr list -R "$REPO" --state open --json "$PRQ"; }
-ready() { printf '%s\n' "$1" | fixture gh issue list -R "$REPO" --state open --label ready --limit 100 --json number,updatedAt; }
-all_issues() { printf '%s\n' "$1" | fixture gh issue list -R "$REPO" --state all --limit 200 --json number,title; }
+ready() { printf '%s\n' "$1" | fixture gh issue list -R "$REPO" --state open --label ready --limit 100 --json number,updatedAt,labels; }
+# lookup <title> <json>: what the search for that exact title returns.
+lookup() { printf '%s\n' "$2" | fixture gh issue list -R "$REPO" --state all --search "\"$1\" in:title" --limit 20 --json number,title,authorAssociation; }
+known_issue() { lookup "$1" "[{\"number\":$2,\"title\":\"$1\",\"authorAssociation\":\"OWNER\"}]"; }
 merged_prs() { printf '%s\n' "$1" | fixture gh pr list -R "$REPO" --state merged --limit 200 --json number,createdAt,mergedAt; }
 daily_comments() { printf '%s\n' "$1" | fixture gh api "repos/$REPO/issues/99/comments" --paginate; }
 daily_marker() {
@@ -72,14 +79,21 @@ pr() {
 }
 GREEN='[{"status":"COMPLETED","conclusion":"SUCCESS","name":"ci"}]'
 RED='[{"status":"COMPLETED","conclusion":"FAILURE","name":"ci"}]'
-ready_issue() { printf '[{"number":%s,"updatedAt":"%s"}]' "$1" "$(ago "$2")"; }
+ready_issue() { printf '[{"number":%s,"updatedAt":"%s","labels":[]}]' "$1" "$(ago "$2")"; }
 verdict_pass() { fixture gantry-verdict-check --pr 7 --repo "$REPO" --no-label < /dev/null; }
 verdict_none() { fixture gantry-verdict-check --pr 7 --repo "$REPO" --no-label < /dev/null; fixture_exit 1 'no verdict at head'; }
 
 watch() { FACTORY_STATE_SUMMARY=$TEST_TMP/summary.json sh "$TEST_TMP/plugin/bin/sf-watch" --repo "$REPO"; }
 
 # stalled_green: PR 7 green, verified at its head, idle for 2 hours, on ready issue 7.
+# reviewed: a trusted review comment naming the head, as the review station posts it.
+reviewed() {
+  printf '[{"author_association":"OWNER","body":"Covered: x\\nFindings: none\\nhead %s"}]\n' "${1:-$HEAD7}" | fixture gh api "repos/$REPO/issues/7/comments" --paginate
+}
+gate_passes() { fixture gantry-gate-evidence < /dev/null; }
 stalled_green() {
+  reviewed
+  gate_passes
   prs "[$(pr 7 false 7200 "$GREEN")]"
   ready "$(ready_issue 7 7200)"
   verdict_pass
@@ -158,7 +172,7 @@ red_pr() {
 
 test_a_flaky_red_ci_failure_gets_one_rerun() {
   world
-  red_pr 1 'step: curl: (56) Recv failure: Connection reset by peer'
+  red_pr 1 "$(printf 'check\tSet up job\t2026-12-10T00:00:00Z The runner has received a shutdown signal')"
   watch > "$TEST_TMP/out" 2>&1 || fail "exit $?: $(cat "$TEST_TMP/out")"
   assert_called "gh run rerun 555 -R $REPO --failed"
   assert_contains "$(fake_stdin)" '"class":"ci","head":"'"$HEAD7"'","action":"rerun"'
@@ -166,7 +180,7 @@ test_a_flaky_red_ci_failure_gets_one_rerun() {
 
 test_a_real_red_ci_failure_gets_no_rerun_and_is_reported_once() {
   world
-  red_pr 1 'test_foo: expected 3, got 4'
+  red_pr 1 "$(printf 'check\tRun tests\t2026-12-10T00:00:00Z test_foo: expected 3, got 4')"
   watch > "$TEST_TMP/out" 2>&1 || fail "exit $?: $(cat "$TEST_TMP/out")"
   assert_eq 0 "$(count_calls 'gh run rerun')" "reruns"
   assert_contains "$(fake_stdin)" '"action":"reported"'
@@ -174,7 +188,7 @@ test_a_real_red_ci_failure_gets_no_rerun_and_is_reported_once() {
 
 test_a_flaky_looking_failure_that_already_had_a_rerun_gets_no_second_one() {
   world
-  red_pr 2 'step: curl: (56) Recv failure: Connection reset by peer'
+  red_pr 2 "$(printf 'check\tSet up job\t2026-12-10T00:00:00Z The runner has received a shutdown signal')"
   watch > "$TEST_TMP/out" 2>&1 || fail "exit $?: $(cat "$TEST_TMP/out")"
   assert_eq 0 "$(count_calls 'gh run rerun')" "reruns"
 }
@@ -263,7 +277,7 @@ test_a_ready_issue_that_sf_state_starts_is_not_reported_before_the_hour() {
 test_a_class_seen_for_the_first_time_files_exactly_one_issue() {
   world
   stalled_green
-  all_issues '[{"number":99,"title":"factory: daily status"}]'
+  lookup 'foreman stall: merge' '[]'
   watch > "$TEST_TMP/out" 2>&1 || fail "exit $?: $(cat "$TEST_TMP/out")"
   assert_eq 1 "$(count_calls "gh issue create -R $REPO --title foreman stall: merge")" "root cause issues"
 }
@@ -298,10 +312,97 @@ test_the_daily_line_is_not_posted_twice_in_a_day() {
 
 test_the_daily_line_creates_its_issue_when_none_exists() {
   world
-  all_issues '[]'
+  lookup 'factory: daily status' '[]'
   printf 'https://github.com/%s/issues/99\n' "$REPO" | fixture gh issue create -R "$REPO" --title "factory: daily status" --body-file -
   daily_comments '[]'
   fixture gh issue comment 99 -R "$REPO" --body-file - < /dev/null
   watch > "$TEST_TMP/out" 2>&1 || fail "exit $?: $(cat "$TEST_TMP/out")"
   assert_eq 1 "$(count_calls "gh issue create -R $REPO --title factory: daily status")" "daily issue creations"
+}
+
+# ---- the watchdog never causes a stop (review of #208) ------------------------------------------------
+
+# ship_stops: a sf-ship that behaves as the real one does when a precondition fails: it runs sf-stop.
+# shellcheck disable=SC2016 # the stub's text is written literally
+ship_stops() {
+  printf '#!/bin/sh\necho "sf-ship $*" >> "$FAKE_LOG"\necho "sf-stop $*" >> "$FAKE_LOG"\necho "STOPPED: stub"\nexit 1\n' > "$TEST_TMP/plugin/bin/sf-ship"
+  chmod +x "$TEST_TMP/plugin/bin/sf-ship"
+}
+never_stopped() {
+  assert_eq 0 "$(count_calls 'sf-ship')" "sf-ship calls"
+  assert_eq 0 "$(count_calls 'sf-stop')" "sf-stop calls"
+}
+
+test_a_verified_pr_whose_review_comment_is_not_posted_yet_is_not_shipped_so_the_issue_is_not_stopped() {
+  world
+  stalled_green
+  ship_stops
+  printf '[]\n' | fixture gh api "repos/$REPO/issues/7/comments" --paginate
+  watch > "$TEST_TMP/out" 2>&1 || fail "exit $?"
+  never_stopped
+}
+
+test_a_review_comment_naming_another_head_does_not_count() {
+  world
+  stalled_green
+  ship_stops
+  reviewed deadbeef
+  watch > "$TEST_TMP/out" 2>&1 || fail "exit $?"
+  never_stopped
+}
+
+test_a_dirty_worktree_is_not_shipped_so_the_issue_is_not_stopped() {
+  world
+  stalled_green
+  ship_stops
+  : > "$TEST_TMP/wt7/untracked"
+  watch > "$TEST_TMP/out" 2>&1 || fail "exit $?"
+  never_stopped
+}
+
+test_a_worktree_behind_the_pr_head_is_not_shipped_so_the_issue_is_not_stopped() {
+  world
+  stalled_green
+  ship_stops
+  git -C "$TEST_TMP/wt7" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m moved
+  watch > "$TEST_TMP/out" 2>&1 || fail "exit $?"
+  never_stopped
+}
+
+test_a_failing_evidence_gate_is_not_shipped_so_the_issue_is_not_stopped() {
+  world
+  stalled_green
+  ship_stops
+  fixture gantry-gate-evidence < /dev/null
+  fixture_exit 1 'gate failed'
+  watch > "$TEST_TMP/out" 2>&1 || fail "exit $?"
+  never_stopped
+}
+
+test_an_owner_held_pr_is_not_shipped_again_once_its_parked_marker_is_at_this_head() {
+  world
+  stalled_green
+  timeline 7 "$(stall_comment merge "$HEAD7" parked)"
+  watch > "$TEST_TMP/out" 2>&1 || fail "exit $?"
+  assert_eq 0 "$(count_calls sf-ship)" "sf-ship calls"
+}
+
+# ---- issue lookups and the flaky classifier (review of #208) ---------------------------------------------
+
+test_an_outsiders_issue_with_the_daily_title_is_not_the_daily_issue() {
+  world
+  lookup 'factory: daily status' '[{"number":5,"title":"factory: daily status","authorAssociation":"NONE"}]'
+  daily_comments '[]'
+  printf 'https://github.com/%s/issues/99\n' "$REPO" | fixture gh issue create -R "$REPO" --title "factory: daily status" --body-file -
+  fixture gh issue comment 99 -R "$REPO" --body-file - < /dev/null
+  watch > "$TEST_TMP/out" 2>&1 || fail "exit $?: $(cat "$TEST_TMP/out")"
+  assert_eq 0 "$(count_calls "gh issue comment 5 ")" "comments on the outsider's issue"
+  assert_eq 1 "$(count_calls "gh issue comment 99 ")" "comments on the factory's own issue"
+}
+
+test_a_failure_in_a_test_step_is_not_rerun_even_when_its_text_looks_like_a_network_error() {
+  world
+  red_pr 1 "$(printf 'check\tRun tests\t2026-12-10T00:00:00Z connection reset by peer')"
+  watch > "$TEST_TMP/out" 2>&1 || fail "exit $?: $(cat "$TEST_TMP/out")"
+  assert_eq 0 "$(count_calls 'gh run rerun')" "reruns"
 }

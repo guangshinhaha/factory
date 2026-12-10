@@ -9,8 +9,8 @@ for how stations are dispatched.
 ## Stall watchdog (#207)
 
 After `sf-act`, each fire runs `sf-watch`: for a `ready` issue whose PR (or, with no PR, the issue itself) has not
-moved for an hour (`SF_WATCH_STALL_SECS`), it runs the pinned merge through `sf-ship` when the PR is green and
-verified (a PR the merge rules reserve for you answers PARKED and is only reported), reruns a transient CI failure
+moved for an hour (`SF_WATCH_STALL_SECS`), it runs the pinned merge through `sf-ship` when the PR is green, verified and reviewed at its head (and its
+worktree is clean and current), so the watchdog never stops an issue the normal path would not, (a PR the merge rules reserve for you answers PARKED and is only reported), reruns a transient CI failure
 once, marks a finished draft PR ready and starts CI, and says why a ready issue with a free slot has not started.
 Each action leaves one `stall` marker comment; the first time a class appears the repo gets one `foreman stall:
 <class>` issue; and the issue `factory: daily status` gets one line a day (merged today, median open-to-merge,
