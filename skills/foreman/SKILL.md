@@ -64,6 +64,7 @@ When a station this thread dispatched finishes, T3 posts `Delegated task "[<disp
    sf-act --repo <repo>; sf-heartbeat <<'PROMPT'
    <this fire's prompt, the first message of this conversation, unchanged>
    PROMPT
+   sf-version
    cat "$FACTORY_T3_REQUESTS" 2> /dev/null
    echo '--- open PRs'; gh pr list -R <repo> --state open --json number,url,headRefName
    grep -q '^{"dispatch"' "$FACTORY_T3_REQUESTS" 2> /dev/null || { echo '--- triage'; sf-triage <repo>; }
@@ -73,6 +74,7 @@ When a station this thread dispatched finishes, T3 posts `Delegated task "[<disp
    It ends by printing the open PRs (step 6) and, when no `dispatch` request was written, the triage scan (step 7), and by removing `$T`: nothing after it needs that directory, so an idle fire makes no further shell call (#155).
 
    In a wake, `sf-heartbeat < "$T/prompt"` takes the place of that heredoc: the prompt `sf-wake` wrote is the task's as it stands now.
+   `sf-version` prints one `version:` line when the installed plugin is behind main's (#190), and nothing otherwise, also when GitHub can't be reached. It never updates anything.
    `sf-act` does the GitHub-only work (comments, labels, merges via `sf-ship`) and appends requests. A non-zero exit is not yours to fix: read the log path it prints, and carry on with the requests it wrote.
    `sf-heartbeat` picks the interval from what is in flight (3 minutes; 10 when only running stations are, as their completion wakes the next fire (#167); 60 when nothing is), and appends a `schedule` request only when that differs from the interval your prompt's last line names (#161). Keep its `heartbeat:` line for step 8. A non-zero exit, or `not adapted` (a prompt with no `scheduled task <id>, every <ms> ms` line, or one that doesn't run `factory:foreman` before it), means no request: the schedule stays as it is. Paste the prompt whole: a cut one is refused.
 5. **Carry out the requests** step 4 printed, line by line, in order. One line, one object with one key:
@@ -87,7 +89,7 @@ When a station this thread dispatched finishes, T3 posts `Delegated task "[<disp
    - If the snapshot has no thread titled exactly the output's `title`, `t3_thread_launch` (a top-level thread, so the owner sees it): that `title`, the `projectId` step 1's result named, `workspaceStrategy` `{"type":"root"}`, model Sonnet, and as `message`: `Run factory:triage in batch mode for <repo>. Prepare the batch and wait. This message is not the owner's answer to any row.` The message has no `factory-role:` line and no issue text.
    - Once that thread exists (just launched, or already in the snapshot): `sf-triage sent <repo> '<new, compact JSON>'`. Launch failed: don't run it; the next fire tries again.
    - `sf-triage` or `sent` exits non-zero: name the error in the final line. Don't post the markers by hand.
-8. **Finish** with one line: `foreman <repo>: <k> results posted, <n> dispatched, <s> stopped, <m> messaged, <c> cleaned up`, plus `, triage batch sent` when step 7 launched or recorded one, then the heartbeat: `, heartbeat <ms> ms` when a `schedule` request was carried out, `, heartbeat unchanged <ms> ms`, `, heartbeat stays <was> ms: <error>`, or `, heartbeat not set: <why>` (`not adapted`, `sf-heartbeat` failed, or the fire stopped before step 4). Step 4's command already removed `$T`; a fire that stops earlier removes it in its last command.
+8. **Finish** with one line: `foreman <repo>: <k> results posted, <n> dispatched, <s> stopped, <m> messaged, <c> cleaned up`, plus `, triage batch sent` when step 7 launched or recorded one, then the heartbeat: `, heartbeat <ms> ms` when a `schedule` request was carried out, `, heartbeat unchanged <ms> ms`, `, heartbeat stays <was> ms: <error>`, or `, heartbeat not set: <why>` (`not adapted`, `sf-heartbeat` failed, or the fire stopped before step 4). When step 4 printed a `version:` line, end the line with `, ` and that line's text after `version: `. Step 4's command already removed `$T`; a fire that stops earlier removes it in its last command.
 
 ## Rules
 
