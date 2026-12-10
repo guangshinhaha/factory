@@ -559,6 +559,21 @@ test_refused_merge_with_a_ci_run_still_pending_is_retried_not_stopped() {
   assert_eq 0 "$(count_calls "gh run rerun")" "reruns"
 }
 
+test_refused_merge_with_a_required_check_pending_is_retried_not_stopped() {
+  # #191: the checks read green when the wait ended, and the refusal came while one was pending again.
+  world auto
+  pr OPEN false MERGEABLE CLEAN
+  printf '[{"name":"test","bucket":"pass"}]\n' | fixture_seq 1 gh pr checks 9 -R "$REPO" --required --json name,bucket
+  printf '[{"name":"test","bucket":"pending"}]\n' | fixture_seq 2 gh pr checks 9 -R "$REPO" --required --json name,bucket
+  fixture gh pr merge 9 -R "$REPO" --squash --match-head-commit "$HEAD_SHA" < /dev/null
+  fixture_exit 1 "X Pull request acme/app#9 is not mergeable: the base branch policy prohibits the merge."
+  ship_status
+  assert_eq 2 "$status" "exit status"
+  assert_contains "$(last_line)" "RETRY: merge refused while required checks are pending (test): "
+  assert_eq 0 "$(count_calls "gh issue comment")" "stop comments"
+  assert_eq 0 "$(count_calls "gh run rerun")" "reruns"
+}
+
 test_required_check_name_with_a_skipped_and_a_pending_run_waits() {
   # #191: gh lists the skipped draft run as the check; the pending run of the same workflow hides.
   world auto

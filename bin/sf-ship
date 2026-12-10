@@ -41,7 +41,7 @@
 #     head (gantry#134: a title/body edit can start a skipped run that hides required checks),
 #     wait again and retry the merge; refused again: stop with gh's refusal text. The run's
 #     attempt count on GitHub records the rerun, so it happens once per head across fires.
-#     A ci.yml run still going at the head (the real run behind a skipped draft run, #191) is
+#     A required check still pending, or a ci.yml run still going at the head (the real run behind a skipped draft run, #191) is
 #     pending in step 5 and makes a refusal a retry (exit 2), never a stop or a rerun.
 #
 #     Also when the PR reads clean but origin/<base> changed a file the PR changed since it forked
@@ -491,6 +491,12 @@ while :; do
   if [ "$status" -eq 0 ]; then
     retry "gh pr merge exited 0 but PR #$pr reads back $state"
   fi
+  # A required check still pending is a timing race, not a policy refusal: retry next fire (#191).
+  read_checks "$tmp/required" --required
+  req_pending=$(jq -r '[.[] | select(.bucket == "pending") | .name] | join(", ") | sub("\n+$"; "")' "$tmp/required") \
+    || retry "required checks of PR #$pr not read: gh pr checks printed no JSON array"
+  req_pending=${req_pending%"$cr"}
+  [ -z "$req_pending" ] || retry "merge refused while required checks are pending ($req_pending): $refusal"
   # gantry#134 workaround, once per head: the newest ci.yml run for the head that is green or
   # already rerun (attempt > 1). GitHub keeps the attempt count, so "once" holds across fires.
   gh run list -R "$repo" --workflow ci.yml --commit "$start_head" --limit 20 --json databaseId,attempt,status,conclusion > "$tmp/runs" \
