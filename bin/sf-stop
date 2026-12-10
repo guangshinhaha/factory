@@ -1,7 +1,12 @@
 #!/bin/sh
 # sf-stop: the factory's only failure exit for an issue. Comments
 # `factory: stopped. <reason>` with a stop marker, then swaps `ready` for `needs-shin`.
-# Usage: sf-stop [--repo owner/repo] [--pr <pr>] <issue> <reason>
+# Usage: sf-stop [--repo owner/repo] [--pr <pr>] [--cause environment|transient] <issue> <reason>
+#
+# --cause names a stop that is not a decision: a machine-setup or transient failure (a worktree that
+# is gone, a worker that crashed twice). It goes into the stop marker, and sf-state resumes the issue
+# after a hold, up to 3 times (#184). No --cause, the default, is a decision (review findings, a
+# FAIL verdict, a conflict, a gate refusal): it waits for triage and is never resumed.
 #
 # The comment carries what the PR changes, why it is risky, what the stations checked at the head
 # and how to check it, then one recommended action (ask_body in lib/factory.sh). With no --pr the
@@ -33,7 +38,16 @@ if [ "${1:-}" = --pr ]; then
   pr=$2
   shift 2
 fi
-[ $# -eq 2 ] || usage_error "usage: sf-stop [--repo owner/repo] [--pr <pr>] <issue> <reason>"
+cause=
+if [ "${1:-}" = --cause ]; then
+  [ $# -ge 2 ] || usage_error "--cause needs environment or transient"
+  case "$2" in
+    environment | transient) cause=$2 ;;
+    *) usage_error "cause [$2] is not environment or transient" ;;
+  esac
+  shift 2
+fi
+[ $# -eq 2 ] || usage_error "usage: sf-stop [--repo owner/repo] [--pr <pr>] [--cause environment|transient] <issue> <reason>"
 issue=$1
 reason=$2
 is_number "$issue" || usage_error "issue [$issue] is not a number"
@@ -46,8 +60,14 @@ marks=$(markers_since_ready "$repo" "$issue") || die "timeline of #$issue not re
 if printf '%s\n' "$marks" | jq -e 'any(.[]; .kind == "stop")' > /dev/null; then
   echo "$me: #$issue already has a stop comment since it was last labelled ready"
 else
-  { ask_body "$repo" "$pr" "factory: stopped. $reason" "the factory stopped and does not retry on its own; the cause is named above."
-    printf '\n<!-- factory:{"kind":"stop"} -->\n'
+  why="the factory stopped and does not retry on its own; the cause is named above."
+  mark='{"kind":"stop"}'
+  if [ -n "$cause" ]; then
+    why="the cause looks like $cause, not a decision about the PR. The factory labels the issue ready again after about 30 minutes, up to 3 times; then it stays stopped."
+    mark="{\"kind\":\"stop\",\"cause\":\"$cause\"}"
+  fi
+  { ask_body "$repo" "$pr" "factory: stopped. $reason" "$why"
+    printf '\n<!-- factory:%s -->\n' "$mark"
   } | gh issue comment "$issue" -R "$repo" --body-file - > /dev/null \
     || die "stop comment not posted on #$issue (gh issue comment failed)"
   echo "$me: posted stop comment on #$issue"

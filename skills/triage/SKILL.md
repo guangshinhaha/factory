@@ -7,7 +7,7 @@ description: "Factory triage: walk a repo's needs-shin issues with Shin one at a
 
 Runs as: Shin's own chat, in or about one repo (the argument, else the current directory's repo), or the batch thread the foreman launches for it. Not a station: a brief with a `factory-role:` line never runs triage; decline it.
 
-The factory stops an issue with `sf-stop`: a `factory: stopped. <reason>` comment, `ready` swapped for `needs-shin`. Triage is the only way back. Triage is also how a new issue gets in (the [batch](#batch)).
+The factory stops an issue with `sf-stop`: a `factory: stopped. <reason>` comment, `ready` swapped for `needs-shin`. Triage is the way back for a decision. A stop whose marker names `"cause":"environment"` or `"transient"` (a missing worktree, an agent that failed twice) is not one: `sf-act` labels it ready again after 30 minutes, up to 3 times, then comments once and leaves it for triage (#184). Triage is also how a new issue gets in (the [batch](#batch)).
 
 **Batch mode** (the first message says batch mode): do only [the batch](#batch), not the steps below.
 
