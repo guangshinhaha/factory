@@ -329,6 +329,72 @@ test_inline_depends_on_with_closed_issue_starts() {
   assert_eq '[{"action":"start","issue":7}]' "$(state)" "actions"
 }
 
+# A `Depends on` an open `live-check` issue whose PR merged is met (#221): the owner's live check is a step
+# on the finished feature, and building the next issue needs the code, not the sign-off.
+# merged_prs <json>: the merged PRs sf-state reads when an open issue carries live-check.
+merged_prs() { printf '%s\n' "$1" | fixture gh pr list -R "$REPO" --state merged --limit 300 --json number,headRefName,isCrossRepository; }
+live_issue() { printf '{"number":%s,"labels":[{"name":"%s"}],"body":""}' "$1" "${2:-live-check}"; }
+
+test_a_dependent_of_a_live_check_issue_whose_pr_merged_starts() {
+  world
+  issues "[$(live_issue 3),$(ready_issue_json 7 'Depends on #3')]"
+  readied 7
+  merged_prs '[{"number":40,"headRefName":"app-3-login","isCrossRepository":false}]'
+  assert_eq '[{"action":"start","issue":7}]' "$(state)" "actions"
+}
+
+test_a_dependent_of_a_live_check_issue_with_no_merged_pr_stays_held() {
+  world
+  issues "[$(live_issue 3),$(ready_issue_json 7 'Depends on #3')]"
+  readied 7
+  merged_prs '[{"number":41,"headRefName":"app-4","isCrossRepository":false}]'
+  assert_eq '[{"action":"hold","issue":7,"reason":"depends on open #3"}]' "$(state)" "actions"
+}
+
+test_a_merged_pr_that_only_looks_like_the_issues_does_not_count() {
+  world
+  issues "[$(live_issue 3),$(ready_issue_json 7 'Depends on #3')]"
+  readied 7
+  # app-30 is issue 30's branch; a fork's app-3 is never the factory's.
+  merged_prs '[{"number":42,"headRefName":"app-30","isCrossRepository":false},{"number":43,"headRefName":"app-3","isCrossRepository":true}]'
+  assert_eq '[{"action":"hold","issue":7,"reason":"depends on open #3"}]' "$(state)" "actions"
+}
+
+test_needs_shin_and_hands_on_still_block_after_their_pr_merged() {
+  for l in needs-shin hands-on; do
+    world
+    issues "[$(live_issue 3 "$l"),$(live_issue 4),$(ready_issue_json 7 'Depends on #3')]"
+    readied 7
+    merged_prs '[{"number":40,"headRefName":"app-3","isCrossRepository":false}]'
+    assert_eq '[{"action":"hold","issue":7,"reason":"depends on open #3"}]' "$(state)" "actions with $l"
+  done
+}
+
+test_an_issue_with_two_dependencies_waits_for_the_one_that_is_not_met() {
+  world
+  issues "[$(live_issue 3),$(live_issue 4),$(ready_issue_json 7 'Depends on #3, #4')]"
+  readied 7
+  merged_prs '[{"number":40,"headRefName":"app-3","isCrossRepository":false}]'
+  assert_eq '[{"action":"hold","issue":7,"reason":"depends on open #4"}]' "$(state)" "actions"
+}
+
+test_the_idle_line_names_a_live_check_blocker_whose_pr_has_not_merged() {
+  world
+  issues "[$(live_issue 3),$(ready_issue_json 7 'Depends on #3'),$(ready_issue_json 8 'Depends on #3')]"
+  readied 7
+  readied 8
+  merged_prs '[]'
+  assert_eq "idle 2 of 2 slots: 2 ready issues held. #3 holds 2 and waits on a human (live-check)." "$(idle_of)" "idle line"
+}
+
+test_merged_prs_are_not_listed_when_no_open_issue_is_live_check() {
+  world
+  issues "[$(ready_issue_json 7 'Depends on #3'),{\"number\":3,\"labels\":[],\"body\":\"\"}]"
+  readied 7
+  state > /dev/null || fail "sf-state failed"
+  assert_eq 0 "$(count_calls 'gh pr list -R acme/app --state merged')" "merged PR reads"
+}
+
 test_never_calls_the_search_api() {
   world
   issues "[$(ready_issue_json 7),$(ready_issue_json 8)]"
