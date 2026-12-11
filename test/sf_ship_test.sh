@@ -395,22 +395,26 @@ overlap_world() {
   git_q branch -f main "$HEAD_SHA"
 }
 
-test_clean_pr_whose_base_moved_on_a_shared_file_rebases_and_asks_for_rereview() {
+# A PR GitHub reads as clean at a head that has a verdict ships pinned to that head, even when main
+# changed a file the PR changed: git merges different hunks, and a rebase would void the verdict (#213).
+test_clean_pr_whose_base_moved_on_a_shared_file_merges_pinned_without_a_rebase() {
   overlap_world
   reviewed "$(review_comment OWNER "$HEAD_SHA")"
-  pr OPEN false MERGEABLE CLEAN
-  echo "PASS: pushed" | fixture gantry-gate-evidence --force-with-lease
+  fixture gh pr merge 9 -R "$REPO" --squash --match-head-commit "$HEAD_SHA" < /dev/null
+  pr_seq 1 OPEN false MERGEABLE CLEAN
+  pr_seq 3 MERGED false MERGEABLE CLEAN "$HEAD_SHA" abc123
   ship_status
-  assert_eq 3 "$status" "exit status ($(cat "$TEST_TMP/err"))"
-  new_head=$(git rev-parse HEAD)
-  assert_eq "REREVIEW: PR #9 rebased onto main, now at $new_head; main also changed shared.txt" "$(last_line)" "result"
-  git merge-base --is-ancestor origin/main HEAD || fail "HEAD is not on top of origin/main"
-  assert_contains "$(fake_stdin)" "main also changed shared.txt"
-  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  assert_eq "MERGED abc123" "$(last_line)" "result"
+  assert_eq "$HEAD_SHA" "$(git rev-parse HEAD)" "HEAD"
+  assert_called "gh pr merge 9 -R $REPO --squash --match-head-commit $HEAD_SHA"
+  assert_eq 0 "$(count_calls "--force-with-lease")" "pushes"
+  assert_eq 0 "$(count_calls "gh issue comment")" "issue comments"
+  assert_eq 0 "$(count_calls "--admin")" "--admin calls"
 }
 
-# main renames the file the PR edits: a rename-collapsing diff would list no overlap.
-test_base_renaming_a_file_the_pr_edited_is_not_merged_unchecked() {
+# main renames the file the PR edits: still a clean merge by GitHub's reading, so it ships.
+test_base_renaming_a_file_the_pr_edited_still_merges_when_github_reads_it_clean() {
   overlap_world
   reviewed "$(review_comment OWNER "$HEAD_SHA")"
   git_q checkout -B main origin/main
@@ -418,35 +422,97 @@ test_base_renaming_a_file_the_pr_edited_is_not_merged_unchecked() {
   git_q push origin main
   git_q checkout app-7
   git_q branch -f main "$HEAD_SHA"
-  pr OPEN false MERGEABLE CLEAN
-  echo "PASS: pushed" | fixture gantry-gate-evidence --force-with-lease
+  pr_seq 1 OPEN false MERGEABLE CLEAN
+  pr_seq 3 MERGED false MERGEABLE CLEAN "$HEAD_SHA" abc123
   ship_status
-  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
-  assert_contains "$(fake_stdin)" "main also changed"
+  assert_eq "MERGED abc123" "$(last_line)" "result"
+  assert_eq 0 "$(count_calls "--force-with-lease")" "pushes"
 }
 
-# A second overlap names the files instead of claiming a conflict.
-test_second_overlap_stop_names_the_files_and_does_not_claim_a_conflict() {
+# A rebase marker from earlier in the round does not stop a PR that is clean now.
+test_overlap_after_an_earlier_rebase_still_merges() {
   overlap_world
   reviewed "$(review_comment OWNER "$HEAD_SHA")"
   rebased='{"event":"commented","author_association":"OWNER","body":"<!-- factory:{\"kind\":\"rebase\",\"pr\":9} -->","created_at":"2026-11-02T00:00:00Z"}'
   timeline "[$READIED,$rebased]"
-  pr OPEN false MERGEABLE CLEAN
+  pr_seq 1 OPEN false MERGEABLE CLEAN
+  pr_seq 3 MERGED false MERGEABLE CLEAN "$HEAD_SHA" abc123
   ship_status
-  assert_eq 1 "$status" "exit status"
-  assert_eq "STOPPED: PR #9 and main both changed shared.txt, again after one rebase" "$(last_line)" "result"
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  assert_eq "MERGED abc123" "$(last_line)" "result"
 }
 
-test_overlap_file_names_are_defused_in_the_comment_and_the_rereview_line() {
-  overlap_world '@someone.txt'
+# Overlap plus BEHIND (a strict up-to-date rule): GitHub says it cannot merge as is, so rebase.
+test_behind_pr_with_a_shared_file_still_rebases() {
+  overlap_world
   reviewed "$(review_comment OWNER "$HEAD_SHA")"
-  pr OPEN false MERGEABLE CLEAN
+  pr OPEN false MERGEABLE BEHIND
   echo "PASS: pushed" | fixture gantry-gate-evidence --force-with-lease
   ship_status
   assert_eq 3 "$status" "exit status ($(cat "$TEST_TMP/err"))"
-  assert_contains "$(last_line)" "&#64;someone.txt"
-  assert_contains "$(fake_stdin)" "&#64;someone.txt"
-  case "$(last_line)$(fake_stdin)" in *@someone*) fail "a raw @name reached the comment or the REREVIEW line" ;; esac
+  git merge-base --is-ancestor origin/main HEAD || fail "HEAD is not on top of origin/main"
+  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
+}
+
+# Overlap plus BEHIND, a second time: stops, as any second rebase does.
+test_second_behind_pr_with_a_shared_file_stops() {
+  overlap_world
+  reviewed "$(review_comment OWNER "$HEAD_SHA")"
+  rebased='{"event":"commented","author_association":"OWNER","body":"<!-- factory:{\"kind\":\"rebase\",\"pr\":9} -->","created_at":"2026-11-02T00:00:00Z"}'
+  timeline "[$READIED,$rebased]"
+  pr OPEN false MERGEABLE BEHIND
+  ship_status
+  assert_eq 1 "$status" "exit status"
+  assert_eq "STOPPED: PR #9 conflicts with main again after one rebase" "$(last_line)" "result"
+  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
+}
+
+# A real conflict on a shared file still stops, naming the file, and leaves the branch alone.
+test_real_conflict_on_a_shared_file_still_stops_naming_it() {
+  overlap_world
+  reviewed "$(review_comment OWNER "$HEAD_SHA")"
+  git_q checkout -B main origin/main
+  printf 'top\nmid\nbottom\nfrom main at the same place\n' > shared.txt
+  git add shared.txt && git_q commit -m "main edits the same lines"
+  git_q push origin main
+  git_q checkout app-7
+  git_q branch -f main "$HEAD_SHA"
+  pr OPEN false CONFLICTING DIRTY
+  ship_status
+  assert_eq 1 "$status" "exit status"
+  assert_contains "$(last_line)" "STOPPED: rebase of PR #9 onto main conflicts in: shared.txt"
+  assert_eq "$HEAD_SHA" "$(git rev-parse HEAD)" "HEAD"
+  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
+}
+
+# Mergeability not computed yet is a wait, then a retry: never a rebase, a merge or a stop.
+test_unknown_mergeability_with_a_shared_file_retries() {
+  overlap_world
+  reviewed "$(review_comment OWNER "$HEAD_SHA")"
+  pr OPEN false UNKNOWN UNKNOWN
+  SF_SHIP_WAIT=0 ship_status
+  assert_eq 2 "$status" "exit status"
+  assert_contains "$(last_line)" "RETRY: PR #9 still pending after 0s: mergeability"
+  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
+  assert_eq 0 "$(count_calls "--force-with-lease")" "pushes"
+  assert_eq 0 "$(count_calls "gh issue comment")" "issue comments"
+}
+
+# A merge gh refuses on a clean, overlapping PR is handled as any refusal: no green ci run, so stop.
+test_refused_merge_of_a_clean_overlapping_pr_stops_with_the_refusal() {
+  overlap_world
+  reviewed "$(review_comment OWNER "$HEAD_SHA")"
+  pr OPEN false MERGEABLE CLEAN
+  fixture gh pr merge 9 -R "$REPO" --squash --match-head-commit "$HEAD_SHA" <<'OUT'
+GraphQL: Head branch was modified. Review and try the merge again.
+OUT
+  fixture_exit 1
+  echo '[]' | fixture gh run list -R "$REPO" --workflow ci.yml --commit "$HEAD_SHA" --limit 20 --json databaseId,attempt,status,conclusion
+  ship_status
+  assert_eq 1 "$status" "exit status"
+  assert_contains "$(last_line)" "STOPPED: merge refused: GraphQL: Head branch was modified"
+  assert_eq 0 "$(count_calls "--admin")" "--admin calls"
+  assert_eq 0 "$(count_calls "gh api repos/$REPO/pulls")" "REST merge calls"
 }
 
 test_clean_pr_whose_base_moved_on_other_files_still_merges() {
