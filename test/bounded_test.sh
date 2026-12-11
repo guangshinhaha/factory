@@ -68,26 +68,32 @@ test_a_hung_gh_makes_sf_state_fail_instead_of_hang() {
   [ "$took" -lt 10 ] || fail "sf-state took ${took}s with a 1s bound"
 }
 
-# sleeps_now: how many of the watcher's orphaned sleeps (`sleep 1`, or the whole bound, parent init) are alive. Skipped where
-# ps has no BSD options (Git Bash).
-sleeps_now() {
-  ps -ax -o ppid= -o command= 2> /dev/null | grep -Ec "^ *1 sleep ($bound|1)\$" || :
-}
-
 test_a_bounded_call_leaves_no_sleep_behind() {
   ps -ax -o ppid= -o command= > /dev/null 2>&1 || return 0
-  mkdir -p "$TEST_TMP/ok"
+  mkdir -p "$TEST_TMP/ok" "$TEST_TMP/shim"
   printf '#!/bin/sh\necho ok\n' > "$TEST_TMP/ok/gh"
   chmod +x "$TEST_TMP/ok/gh"
-  PATH="$TEST_TMP/ok:$PATH"
-  # A bound only this run uses ($$ differs per run), so another run's sleeps never match.
-  bound=$((10000 + $$ % 20000))
-  before=$(sleeps_now)
-  bounded "i=0; while [ \$i -lt 60 ]; do run_bounded $bound true; i=\$((i + 1)); done"
+  # A `sleep` shim logs the pid of each sleep the watchers start, so only this test's own sleeps count:
+  # other tests run in parallel and have sleeps of their own, briefly orphaned as their watchers end.
+  real_sleep=$(command -v sleep)
+  : > "$TEST_TMP/sleep.pids"
+  printf '#!/bin/sh\necho $$ >> "%s"\nexec "%s" "$@"\n' "$TEST_TMP/sleep.pids" "$real_sleep" > "$TEST_TMP/shim/sleep"
+  chmod +x "$TEST_TMP/shim/sleep"
+  saved_path=$PATH
+  PATH="$TEST_TMP/shim:$TEST_TMP/ok:$PATH"
+  bounded "i=0; while [ \$i -lt 20 ]; do run_bounded 5000 $real_sleep 0.2; i=\$((i + 1)); done"
+  PATH=$saved_path
   assert_status0 "$status" "exit status" "$TEST_TMP/err"
-  sleep 2
-  after=$(sleeps_now)
-  [ "$after" -le "$before" ] || fail "60 fast calls left $((after - before)) sleeps behind"
+  [ -s "$TEST_TMP/sleep.pids" ] || fail "the watchers started no sleep through the shim"
+  # run_bounded returns only after its watcher ended, and the watcher reaps its sleep first: none is alive now.
+  alive=$(
+    n=0
+    while read -r pid; do
+      if kill -0 "$pid" 2> /dev/null; then n=$((n + 1)); fi
+    done < "$TEST_TMP/sleep.pids"
+    echo "$n"
+  )
+  [ "$alive" -eq 0 ] || fail "20 calls left $alive of their sleeps alive after the call returned"
 }
 
 test_a_command_that_exits_143_itself_is_not_a_timeout() {
