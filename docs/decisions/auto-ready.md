@@ -1,6 +1,6 @@
 # Auto-ready (#159)
 
-In a private repo whose CLAUDE.md on the default branch has exactly one `factory-auto-ready: true`
+In a repo whose CLAUDE.md on the default branch has exactly one `factory-auto-ready: true`
 line, the factory may label an issue `ready` without the owner. `bin/sf-autoready` holds every
 rule; the triage batch only proposes rows to it. `sf-ship` parks the risky merges.
 
@@ -11,12 +11,17 @@ rule; the triage batch only proposes rows to it. `sf-ship` parks the risky merge
 
 - **Why a gate script:** triage is a model reading prose. A refusal that must hold (an outside
   author, a cap, the kill switch) needs a test, so it lives in a script.
-- **Why public repos are off:** agents file issues with the owner's token, so `author_association`
-  is OWNER for their issues too. In a public repo anyone can file, and an agent can copy a
-  stranger's text into an issue of its own. Rule 3 needs a follow-up marker
-  (`<!-- factory:{"kind":"follow-up","parent":N} -->`) to tell them apart, and nothing writes it
-  yet, so `sf-autoready` is off in any repo that isn't private until #177 lands. In a private repo
-  a follow-up qualifies only when N was readied by the owner, and only OWNER issues qualify.
+- **Public and internal repos (the owner's call, 2026-12-10):** agents file issues with the owner's
+  token, so `author_association` is OWNER for their issues too, and in a public repo anyone can file,
+  so an agent can copy a stranger's text into an issue of its own. Nothing yet marks the issues
+  agents file (#177), so such an issue is indistinguishable from one the owner wrote. The owner chose
+  to accept that gap and turn the public clause of rule 3 on: the issue's author must be OWNER, it
+  must carry no factory follow-up marker (an unreadable one counts), and its Done when and any open
+  calls must be the owner's, never drafted or decided by the factory. The other limits still hold:
+  the opt-in line, the caps, the kill switch, and `sf-ship` parking moderate and high risk or
+  risky-path PRs. What the gap still allows: a plainly low-risk issue with a copied stranger's text,
+  filed by an agent, can be readied and merged without the owner. #177 closes it. In a private repo a
+  follow-up qualifies only when N was readied by the owner.
 - **A factory-drafted Done when:** the owner's decision of 2026-12-03, amending rule 2. The
   drafted text, the decided picks and the issue are scanned for what #129 says still waits
   (spending or credentials, prod deploys, deleting or migrating real data, weakening tests or CI,

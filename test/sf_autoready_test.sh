@@ -113,13 +113,63 @@ test_an_owner_issue_with_a_done_when_is_readied_with_label_and_marker() {
   assert_eq 0 "$(count_calls "gh issue edit 7 -R $REPO --body-file -")" "body edits"
 }
 
-test_a_public_or_internal_repo_never_auto_readies() {
+# Public and internal repos (#159 rule 3, public clause): only an issue the owner wrote, with a Done when
+# already in it, and no follow-up marker. An agent files with the owner's token, so its issue reads as the
+# owner's until #177 marks it: that gap is accepted for public repos by the owner, and nothing else loosens.
+test_a_public_or_internal_repo_readies_an_owner_issue_that_already_has_a_done_when() {
   world
   open_issues "[$(issue 7)]"
   for v in public internal; do
     visibility "$v"
-    assert_off "not private; auto-ready serves private repos only until follow-up issues are marked (#177)"
+    autoready check "$REPO"
+    assert_eq ON "$last" "$v repo check ($(cat "$TEST_TMP/err"))"
+    autoready ready "$REPO" 7
+    assert_status0 "$status" "$v ready exit status" "$TEST_TMP/err"
+    assert_eq "READIED #7" "$last" "$v ready result"
   done
+}
+
+test_a_public_repo_still_needs_the_opt_in_line_and_obeys_the_kill_switch() {
+  world
+  visibility public
+  claude_md '# app'
+  open_issues "[$(issue 7)]"
+  assert_off "no factory-auto-ready"
+}
+
+test_a_public_repo_refuses_an_author_who_is_not_the_owner() {
+  world
+  visibility public
+  for a in CONTRIBUTOR NONE FIRST_TIME_CONTRIBUTOR; do
+    open_issues "[$(issue 7 '' "$a")]"
+    assert_refused "not the owner" 7
+  done
+}
+
+test_a_public_repo_refuses_a_station_follow_up_even_of_an_owner_readied_parent() {
+  world
+  visibility public
+  open_issues "[$(issue 7 '' OWNER "$FU_BODY")]"
+  timeline 2 '[{"event":"labeled","label":{"name":"ready"},"created_at":"2026-11-01T00:00:00Z"}]'
+  assert_refused "public repo" 7
+  # An unreadable factory marker counts as a follow-up too.
+  open_issues "[$(issue 7 '' OWNER "$DW
+<!-- factory:{kind: follow-up} -->")]"
+  assert_refused "public repo" 7
+}
+
+test_a_public_repo_refuses_a_drafted_done_when_and_decided_picks() {
+  world
+  visibility public
+  open_issues "[$(issue 7 '' OWNER 'No criteria here.')]"
+  assert_refused "public repo" 7 --done-when "$(file dw '- Works.')"
+  open_issues "[$(issue 7 '' OWNER "$DW
+
+## Open
+
+- Which colour?")]"
+  assert_refused "public repo" 7 --decided "$(file dc '- Blue.')"
+  assert_refused "open product calls" 7
 }
 
 test_a_drafted_done_when_in_a_private_repo_is_written_before_the_label() {

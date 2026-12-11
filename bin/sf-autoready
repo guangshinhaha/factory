@@ -8,9 +8,12 @@
 #        --decided FILE     product calls the factory decided, for `## Decided`
 #
 # Repo-wide, read from GitHub (never a checkout):
-#  0. Private repos only. A public repo (any visibility but `private`) is off until agents mark the
-#     issues they file with a follow-up marker (#177): until then an agent's issue looks like the
-#     owner's, and an agent can copy a stranger's text into one.
+#  0. Visibility: a private repo follows every rule below. A public or internal repo (any visibility
+#     but `private`) follows them under rule 6's public clause: the issue's author must be OWNER with
+#     no factory follow-up marker, and the Done when and any open calls must be the owner's, never
+#     drafted or decided by the factory. An agent files with the owner's token, so until agents mark
+#     the issues they file (#177) one that copied a stranger's text reads as the owner's: the owner
+#     accepted that gap for public repos (#159).
 #  1. Opt-in: CLAUDE.md on the default branch has exactly one line that counts
 #     (auto_ready_settings in lib/factory.sh: outside code fences and HTML comments, starting like
 #     `factory-auto-ready`), and it is `factory-auto-ready: true`. Missing, repeated or
@@ -24,7 +27,7 @@
 # Per issue:
 #  5. Open, not a PR, none of ready, needs-shin, icebox, epic, consult-shin, auto-readied,
 #     auto-ready-off.
-#  6. Provenance: author_association OWNER. A body marker `<!-- factory:{"kind":"follow-up",
+#  6. Provenance: author_association OWNER (a public repo: and no follow-up marker at all). A body marker `<!-- factory:{"kind":"follow-up",
 #     "parent":P} -->` (on one line or several) makes it a station follow-up: it qualifies only
 #     when P has a `ready` label event and no sign it was auto-readied (an auto-readied parent
 #     never qualifies its children). An unreadable factory marker in the body counts as one.
@@ -124,7 +127,6 @@ rv=$(jq -r 'select(type == "object" and (.default_branch | type == "string"))
 [ -n "$rv" ] || broken "repo $repo not read: gh api printed no repository"
 private='' branch=''
 eval "${rv%"$cr"}"
-[ "$private" = true ] || off "$repo is not private; auto-ready serves private repos only until follow-up issues are marked (#177)"
 
 : > "$tmp/claude"
 if ! gh api -H 'Accept: application/vnd.github.raw' "repos/$repo/contents/CLAUDE.md?ref=$branch" > "$tmp/claude" 2> "$tmp/err"; then
@@ -205,6 +207,14 @@ eval "${facts%"$cr"}"
 
 [ -z "$held" ] || refuse "#$issue is labelled $held"
 [ "$assoc" = OWNER ] || refuse "#$issue was written by a ${assoc:-unknown} author, not the owner"
+# Public and internal repos (#159 rule 3, public clause): anyone can file there, and an agent files with
+# the owner's token, so its issue reads as the owner's too (#177 will mark them). Only an issue with no
+# factory follow-up marker (an unreadable one counts), and a Done when and open calls the owner already
+# wrote, qualify; nothing the factory drafted or decided does.
+if [ "$private" != true ]; then
+  [ "$followup" = false ] || refuse "#$issue carries a factory follow-up marker; in a public repo only an issue the owner wrote qualifies"
+  [ -z "$drafted$decided" ] || refuse "#$issue is in a public repo, where a Done when or picks the factory drafted do not qualify"
+fi
 if [ "$followup" = true ]; then
   for p in $parents; do
     is_number "$p" || refuse "#$issue is a station follow-up whose marker names no parent issue"
