@@ -370,7 +370,7 @@ test_first_conflict_rebases_pushes_with_lease_and_asks_for_rereview() {
 # origin/main and app-7 both edit shared.txt (different ends, so the rebase has no conflict) while
 # GitHub still reads the PR as clean: the pre-merge review and CI cover a head main has moved past.
 overlap_world() {
-  ovf=${1:-shared.txt}
+  ovf=shared.txt
   world auto
   printf 'top\nmid\nbottom\n' > "$ovf"
   git add "$ovf" && git_q commit -m "shared base"
