@@ -395,58 +395,56 @@ overlap_world() {
   git_q branch -f main "$HEAD_SHA"
 }
 
-test_clean_pr_whose_base_moved_on_a_shared_file_rebases_and_asks_for_rereview() {
+# GitHub's own verdict decides, not file overlap: a PR that reads CLEAN ships pinned to its head even
+# though main changed the same file since it forked (#213).
+test_clean_pr_whose_base_moved_on_a_shared_file_ships_pinned_to_its_head() {
   overlap_world
   reviewed "$(review_comment OWNER "$HEAD_SHA")"
-  pr OPEN false MERGEABLE CLEAN
-  echo "PASS: pushed" | fixture gantry-gate-evidence --force-with-lease
+  pr_seq 1 OPEN false MERGEABLE CLEAN
+  pr_seq 3 MERGED false MERGEABLE CLEAN "$HEAD_SHA" abc123
   ship_status
-  assert_eq 3 "$status" "exit status ($(cat "$TEST_TMP/err"))"
-  new_head=$(git rev-parse HEAD)
-  assert_eq "REREVIEW: PR #9 rebased onto main, now at $new_head; main also changed shared.txt" "$(last_line)" "result"
-  git merge-base --is-ancestor origin/main HEAD || fail "HEAD is not on top of origin/main"
-  assert_contains "$(fake_stdin)" "main also changed shared.txt"
-  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  assert_eq "MERGED abc123" "$(last_line)" "result"
+  assert_called "gh pr merge 9 -R $REPO --squash --match-head-commit $HEAD_SHA"
+  assert_eq 0 "$(count_calls "--force-with-lease")" "pushes"
 }
 
-# main renames the file the PR edits: a rename-collapsing diff would list no overlap.
-test_base_renaming_a_file_the_pr_edited_is_not_merged_unchecked() {
-  overlap_world
-  reviewed "$(review_comment OWNER "$HEAD_SHA")"
-  git_q checkout -B main origin/main
-  git mv shared.txt moved.txt && git_q commit -m "main renames shared.txt"
-  git_q push origin main
-  git_q checkout app-7
-  git_q branch -f main "$HEAD_SHA"
-  pr OPEN false MERGEABLE CLEAN
-  echo "PASS: pushed" | fixture gantry-gate-evidence --force-with-lease
-  ship_status
-  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
-  assert_contains "$(fake_stdin)" "main also changed"
-}
-
-# A second overlap names the files instead of claiming a conflict.
-test_second_overlap_stop_names_the_files_and_does_not_claim_a_conflict() {
+# The same overlap after one rebase already happened still ships when the PR reads clean.
+test_clean_pr_on_a_shared_file_ships_even_after_one_rebase() {
   overlap_world
   reviewed "$(review_comment OWNER "$HEAD_SHA")"
   rebased='{"event":"commented","author_association":"OWNER","body":"<!-- factory:{\"kind\":\"rebase\",\"pr\":9} -->","created_at":"2026-11-02T00:00:00Z"}'
   timeline "[$READIED,$rebased]"
-  pr OPEN false MERGEABLE CLEAN
+  pr_seq 1 OPEN false MERGEABLE CLEAN
+  pr_seq 3 MERGED false MERGEABLE CLEAN "$HEAD_SHA" abc123
   ship_status
-  assert_eq 1 "$status" "exit status"
-  assert_eq "STOPPED: PR #9 and main both changed shared.txt, again after one rebase" "$(last_line)" "result"
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  assert_eq "MERGED abc123" "$(last_line)" "result"
 }
 
-test_overlap_file_names_are_defused_in_the_comment_and_the_rereview_line() {
+# A real conflict still stops, after one rebase, and names the file both sides changed.
+test_second_conflict_on_a_shared_file_stops_and_names_the_file() {
+  overlap_world
+  reviewed "$(review_comment OWNER "$HEAD_SHA")"
+  rebased='{"event":"commented","author_association":"OWNER","body":"<!-- factory:{\"kind\":\"rebase\",\"pr\":9} -->","created_at":"2026-11-02T00:00:00Z"}'
+  timeline "[$READIED,$rebased]"
+  pr OPEN false CONFLICTING DIRTY
+  ship_status
+  assert_eq 1 "$status" "exit status"
+  assert_eq "STOPPED: PR #9 conflicts with main again after one rebase; both changed: shared.txt" "$(last_line)" "result"
+  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
+}
+
+test_conflict_file_names_are_defused_in_the_stop_line() {
   overlap_world '@someone.txt'
   reviewed "$(review_comment OWNER "$HEAD_SHA")"
-  pr OPEN false MERGEABLE CLEAN
-  echo "PASS: pushed" | fixture gantry-gate-evidence --force-with-lease
+  rebased='{"event":"commented","author_association":"OWNER","body":"<!-- factory:{\"kind\":\"rebase\",\"pr\":9} -->","created_at":"2026-11-02T00:00:00Z"}'
+  timeline "[$READIED,$rebased]"
+  pr OPEN false CONFLICTING DIRTY
   ship_status
-  assert_eq 3 "$status" "exit status ($(cat "$TEST_TMP/err"))"
+  assert_eq 1 "$status" "exit status"
   assert_contains "$(last_line)" "&#64;someone.txt"
-  assert_contains "$(fake_stdin)" "&#64;someone.txt"
-  case "$(last_line)$(fake_stdin)" in *@someone*) fail "a raw @name reached the comment or the REREVIEW line" ;; esac
+  case "$(last_line)" in *@someone*) fail "a raw @name reached the stop line" ;; esac
 }
 
 test_clean_pr_whose_base_moved_on_other_files_still_merges() {
@@ -505,6 +503,51 @@ test_rebase_with_conflicting_files_stops_and_restores_the_branch() {
   assert_eq "" "$(git status --porcelain)" "worktree status"
 }
 
+# no_identity: git has no committer identity in the checkout (the machine has no global one).
+no_identity() {
+  git config --unset user.name
+  git config --unset user.email
+  git config user.useConfigOnly true
+  # Hide the machine's config but keep its line-ending settings: on Windows, `core.autocrlf` comes from
+  # the system config, and dropping it makes every file checked out with CRLF look modified, so sf-ship
+  # stops at its clean-worktree check before it reaches the identity check.
+  : > "$TEST_TMP/noident.gitconfig"
+  for key in core.autocrlf core.eol core.safecrlf; do
+    value=$(git config --get "$key") || continue
+    git config -f "$TEST_TMP/noident.gitconfig" "$key" "$value"
+  done
+  GIT_CONFIG_GLOBAL=$TEST_TMP/noident.gitconfig GIT_CONFIG_SYSTEM=/dev/null
+  export GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM
+}
+
+test_rebase_without_a_git_identity_is_a_retry_with_a_one_line_fix_not_a_stop() {
+  world auto
+  advance_main
+  pr OPEN false CONFLICTING DIRTY
+  no_identity
+  ship_status
+  assert_eq 2 "$status" "exit status"
+  assert_contains "$(last_line)" "RETRY: setup: git has no committer identity here, so PR #9 cannot be rebased; run: git config --global user.name"
+  assert_eq "$HEAD_SHA" "$(git rev-parse HEAD)" "HEAD"
+  assert_eq 0 "$(count_calls "gh issue comment")" "comments (no stop)"
+  assert_eq 0 "$(count_calls "gh issue edit")" "label edits (not needs-shin)"
+}
+
+test_rebase_that_fails_without_a_conflict_is_a_retry_with_one_line_of_git_output() {
+  world auto
+  advance_main
+  pr OPEN false CONFLICTING DIRTY
+  # A pre-rebase hook that fails: no unmerged file, so not a conflict.
+  mkdir -p .git/hooks
+  printf '#!/bin/sh\necho "hook says no" >&2\nexit 1\n' > .git/hooks/pre-rebase
+  chmod +x .git/hooks/pre-rebase
+  ship_status
+  assert_eq 2 "$status" "exit status"
+  assert_contains "$(last_line)" "RETRY: rebase of PR #9 onto main failed without a conflict: "
+  assert_eq "$HEAD_SHA" "$(git rev-parse HEAD)" "HEAD"
+  assert_eq 0 "$(count_calls "gh issue comment")" "comments (no stop)"
+}
+
 test_push_failure_after_rebase_restores_the_branch_and_retries() {
   world auto
   advance_main
@@ -543,6 +586,48 @@ test_merge_refused_twice_stops_with_the_refusal() {
   assert_contains "$(last_line)" "STOPPED: merge refused: X Pull request acme/app#9 is not mergeable: the base branch policy prohibits the merge."
   assert_eq 2 "$(count_calls "gh pr merge 9")" "merge attempts"
   assert_eq 1 "$(count_calls "gh run rerun")" "reruns"
+}
+
+test_refused_merge_with_a_ci_run_still_pending_is_retried_not_stopped() {
+  # #191: the draft run was skipped, the real run is still going; the refusal is a timing race.
+  world auto
+  pr OPEN false MERGEABLE CLEAN
+  fixture gh pr merge 9 -R "$REPO" --squash --match-head-commit "$HEAD_SHA" < /dev/null
+  fixture_exit 1 "X Pull request acme/app#9 is not mergeable: the base branch policy prohibits the merge."
+  ci_runs '[{"databaseId":5000,"attempt":1,"status":"completed","conclusion":"skipped"},{"databaseId":5001,"attempt":1,"status":"in_progress","conclusion":""}]'
+  ship_status
+  assert_eq 2 "$status" "exit status"
+  assert_contains "$(last_line)" "RETRY: merge refused while ci run 5001 is still running"
+  assert_eq 0 "$(count_calls "gh issue comment")" "stop comments"
+  assert_eq 0 "$(count_calls "gh run rerun")" "reruns"
+}
+
+test_refused_merge_with_a_required_check_pending_is_retried_not_stopped() {
+  # #191: the checks read green when the wait ended, and the refusal came while one was pending again.
+  world auto
+  pr OPEN false MERGEABLE CLEAN
+  printf '[{"name":"test","bucket":"pass"}]\n' | fixture_seq 1 gh pr checks 9 -R "$REPO" --required --json name,bucket
+  printf '[{"name":"test","bucket":"pending"}]\n' | fixture_seq 2 gh pr checks 9 -R "$REPO" --required --json name,bucket
+  fixture gh pr merge 9 -R "$REPO" --squash --match-head-commit "$HEAD_SHA" < /dev/null
+  fixture_exit 1 "X Pull request acme/app#9 is not mergeable: the base branch policy prohibits the merge."
+  ship_status
+  assert_eq 2 "$status" "exit status"
+  assert_contains "$(last_line)" "RETRY: merge refused while required checks are pending (test): "
+  assert_eq 0 "$(count_calls "gh issue comment")" "stop comments"
+  assert_eq 0 "$(count_calls "gh run rerun")" "reruns"
+}
+
+test_required_check_name_with_a_skipped_and_a_pending_run_waits() {
+  # #191: gh lists the skipped draft run as the check; the pending run of the same workflow hides.
+  world auto
+  with_ci
+  pr OPEN false MERGEABLE CLEAN
+  checks '[{"name":"test","bucket":"skipping"}]'
+  ci_runs '[{"databaseId":5000,"attempt":1,"status":"completed","conclusion":"skipped"},{"databaseId":5001,"attempt":1,"status":"in_progress","conclusion":""}]'
+  SF_SHIP_WAIT=0 ship_status
+  assert_eq 2 "$status" "exit status"
+  assert_contains "$(last_line)" "RETRY: PR #9 still pending after 0s: ci.yml run"
+  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
 }
 
 test_rerun_is_not_repeated_on_a_later_fire() {
@@ -1334,4 +1419,145 @@ test_a_bracket_glob_does_not_match_a_single_letter_folder() {
   on_main .github/gantry-risky-paths "$(printf 'app/[id]/page.tsx\n')"
   pr_commit app/i/page.tsx x
   assert_merges
+
+# --debrief (#160): a debrief's docs PR has no review or verify; only docs/solutions/ qualifies.
+# docs_only_pr: app-7's only change is a note under docs/solutions/, at the head the PR reads.
+docs_only_pr() {
+  git rm -q feature.txt
+  mkdir -p docs/solutions
+  printf 'note\n' > docs/solutions/note.md
+  git add docs/solutions/note.md
+  git_q commit -m "docs: debrief notes"
+  git_q push -f origin app-7
+  HEAD_SHA=$(git rev-parse HEAD)
+  pr OPEN false MERGEABLE CLEAN
+  fixture gh pr merge 9 -R "$REPO" --squash --match-head-commit "$HEAD_SHA" < /dev/null
+}
+ship_debrief_status() {
+  status=0
+  sh "$FACTORY_ROOT/bin/sf-ship" --repo "$REPO" --debrief 7 9 > "$TEST_TMP/out" 2> "$TEST_TMP/err" || status=$?
+}
+
+test_debrief_docs_only_pr_merges_without_a_verdict_or_a_review() {
+  world auto
+  docs_only_pr
+  pr_seq 1 OPEN false MERGEABLE CLEAN
+  pr_seq 3 MERGED false MERGEABLE CLEAN "$HEAD_SHA" abc123
+  ship_debrief_status
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  assert_eq "MERGED abc123" "$(last_line)" "result"
+  assert_eq 0 "$(count_calls "gantry-verdict-check")" "verdict checks"
+  assert_eq 0 "$(count_calls "gh api repos/$REPO/issues/9/comments")" "review comment reads"
+  assert_called "gh pr merge 9 -R $REPO --squash --match-head-commit $HEAD_SHA"
+}
+
+test_debrief_pr_that_touches_anything_outside_docs_solutions_waits_for_the_owner() {
+  world auto
+  # The default PR changes feature.txt.
+  ship_debrief_status
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  assert_eq PARKED "$(last_line)" "result"
+  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
+  assert_contains "$(fake_stdin)" "the debrief PR changes paths outside docs/solutions/"
+}
+
+# debrief_entry_pr <setup>: app-7's only change is what <setup> (a shell command) does under docs/solutions/.
+debrief_entry_pr() {
+  git rm -q feature.txt
+  mkdir -p docs/solutions
+  eval "$1"
+  git_q commit -m "docs: debrief entry"
+  git_q checkout -f HEAD
+  git_q push -f origin app-7
+  HEAD_SHA=$(git rev-parse HEAD)
+  pr OPEN false MERGEABLE CLEAN
+}
+
+# assert_debrief_held <reason>: parked, nothing merged, and the one-line reason said.
+assert_debrief_held() {
+  ship_debrief_status
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  assert_eq PARKED "$(last_line)" "result"
+  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
+  assert_contains "$(fake_stdin)" "$1"
+}
+
+test_debrief_pr_with_a_symlink_to_a_path_outside_docs_solutions_waits_for_the_owner() {
+  world auto
+  # shellcheck disable=SC2016 # eval'd inside debrief_entry_pr
+  debrief_entry_pr 'git update-index --add --cacheinfo 120000,"$(printf ../../bin | git hash-object -w --stdin)",docs/solutions/lnk'
+  assert_debrief_held "is not a regular non-executable file"
+}
+
+test_debrief_pr_with_a_symlink_to_an_absolute_path_waits_for_the_owner() {
+  world auto
+  # shellcheck disable=SC2016 # eval'd inside debrief_entry_pr
+  debrief_entry_pr 'git update-index --add --cacheinfo 120000,"$(printf /etc/passwd | git hash-object -w --stdin)",docs/solutions/lnk'
+  assert_debrief_held "is not a regular non-executable file"
+}
+
+test_debrief_pr_that_turns_a_note_into_a_symlink_waits_for_the_owner() {
+  world auto
+  # The note is already on main, so the PR only changes its type.
+  git_q checkout main
+  mkdir -p docs/solutions
+  commit docs/solutions/note.md note
+  git_q push origin main
+  git_q checkout app-7
+  git_q merge --no-edit main
+  git_q push origin app-7
+  # shellcheck disable=SC2016 # eval'd inside debrief_entry_pr
+  debrief_entry_pr 'git update-index --cacheinfo 120000,"$(printf ../../bin | git hash-object -w --stdin)",docs/solutions/note.md'
+  assert_debrief_held "is not a regular non-executable file"
+}
+
+test_debrief_pr_with_a_gitlink_waits_for_the_owner() {
+  world auto
+  # shellcheck disable=SC2016 # the setup is eval'd inside debrief_entry_pr, so it expands there
+  debrief_entry_pr 'git update-index --add --cacheinfo 160000,"$(git rev-parse HEAD)",docs/solutions/sub && mkdir docs/solutions/sub'
+  assert_debrief_held "is not a regular non-executable file"
+}
+
+test_debrief_pr_with_an_executable_file_waits_for_the_owner() {
+  world auto
+  # shellcheck disable=SC2016 # eval'd inside debrief_entry_pr
+  debrief_entry_pr 'git update-index --add --cacheinfo 100755,"$(printf "#!/bin/sh\\n" | git hash-object -w --stdin)",docs/solutions/run.sh'
+  assert_debrief_held "is not a regular non-executable file"
+}
+
+test_debrief_pr_with_no_net_change_waits_for_the_owner() {
+  world auto
+  debrief_entry_pr ':'
+  assert_debrief_held "the debrief PR changes nothing"
+}
+
+test_debrief_pr_in_supervised_mode_is_left_ready_for_the_owner() {
+  world supervised
+  docs_only_pr
+  ship_debrief_status
+  assert_status0 "$status" "exit status" "$TEST_TMP/err"
+  assert_eq PARKED "$(last_line)" "result"
+  assert_eq 0 "$(count_calls "gh pr merge")" "merge calls"
+}
+
+test_debrief_pr_with_a_failed_check_is_reported_without_stopping_the_closed_issue() {
+  world auto
+  docs_only_pr
+  pr OPEN false MERGEABLE BLOCKED
+  checks '[{"name":"gantry / ci-ok","bucket":"fail"}]'
+  ship_debrief_status
+  assert_eq 1 "$status" "exit status"
+  assert_eq "STOPPED: required checks failed on PR #9: gantry / ci-ok" "$(last_line)" "result"
+  assert_eq 0 "$(count_calls "gh issue comment")" "comments on the issue"
+  assert_eq 0 "$(count_calls "gh issue edit")" "label edits"
+}
+
+test_debrief_pr_with_a_pending_check_is_retried() {
+  world auto
+  docs_only_pr
+  pr OPEN false MERGEABLE BLOCKED
+  checks '[{"name":"gantry / ci-ok","bucket":"pending"}]'
+  SF_SHIP_WAIT=0 ship_debrief_status
+  assert_eq 2 "$status" "exit status"
+  assert_contains "$(last_line)" "RETRY: PR #9 still pending after 0s"
 }

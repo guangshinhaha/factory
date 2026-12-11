@@ -17,7 +17,8 @@
 #   ship       sf-ship; merged or parked -> `debrief` (fresh branch from origin's default, never
 #              the PR branch, so the verdict stands) + inline `lessons`; rebased -> new review,
 #              verify and ship
-#   lessons    pushes debrief's notes as a docs PR, files general lessons as shinstack friction
+#   lessons    pushes debrief's notes as a docs PR, files general lessons as shinstack friction, and ships
+#              the docs PR with `sf-ship --debrief` (merged, parked or left for the owner; waiting: next fire)
 # A review whose findings all need only PR body text reports `body_only` + `body_append`: sf-act
 # appends the text to the PR body and carries on, in any round (#53).
 # Round 2 tasks (after review findings or a verify FAIL in round 1) carry the suffix ` r2`.
@@ -32,6 +33,9 @@
 # A build, review, verify or debrief agent that ended with outcome=failure and no report (no
 # escalation names it) gets `retry` once (usage limit: hold), then a stop whose comment carries
 # its last output and how to rerun (#57).
+# A stop whose cause is the machine or a transient failure, not a decision (a missing worktree, an agent
+# that failed twice) says so in its marker (sf-stop --cause). sf-state then asks for `resume` after 30
+# minutes: the issue is labelled ready again, at most 3 times, then one comment and it stays stopped (#184).
 # An issue closed before its Run merged (no debrief or lessons task) gets `abandon`: its workers stopped, open tasks failed.
 # A stop keeps the worktree for triage; a closed issue whose Run is over gets `cleanup`: its
 # worktree and merged branch removed, never a dirty one.
@@ -56,6 +60,8 @@ case ":$PATH:" in
 esac
 
 SHINSTACK_REPO=guangshinhaha/shinstack
+# A ship task whose sf-ship gives the same RETRY on this many fires in a row gets one comment (#196).
+RETRY_STALL_AFTER=6
 
 # trace <reason>: leave the reason where a person looks (see above). Needs the repo, so a failure
 # before it is known goes unrecorded.
@@ -419,7 +425,20 @@ CONSULT
 # The PR (when the branch has one open) goes to sf-stop so the stop comment can say what it changes.
 stop_now() {
   sn_pr=$(open_pr "$(branch)" 2> /dev/null) || sn_pr=
-  if [ -n "$sn_pr" ]; then sf-stop --repo "$repo" --pr "$sn_pr" "$issue" "$@"; else sf-stop --repo "$repo" "$issue" "$@"; fi
+  set -- "$issue" "$@"
+  # A cause (environment or transient) lets sf-state resume the issue later (#184); no cause is a decision.
+  if [ -n "${stop_cause:-}" ]; then set -- --cause "$stop_cause" "$@"; fi
+  if [ -n "$sn_pr" ]; then set -- --pr "$sn_pr" "$@"; fi
+  sf-stop --repo "$repo" "$@"
+}
+# caused <cause> <command...>: the command's stops carry that cause.
+caused() {
+  stop_cause=$1
+  shift
+  "$@"
+  caused_rc=$?
+  stop_cause=
+  return "$caused_rc"
 }
 
 # give_up <task> <station> <reason>: mark the task failed with a stop result, then sf-stop.
@@ -750,11 +769,12 @@ step_gate() {
 step_ship() {
   pr=$3
   wt=$(branch_wt "$(branch)")
-  [ -n "$wt" ] || { give_up "$2" ship "no worktree on branch $(branch)"; return 1; }
+  [ -n "$wt" ] || { caused environment give_up "$2" ship "no worktree on branch $(branch)"; return 1; }
   stage ship
   rc=0
   (cd "$wt" && sf-ship --repo "$repo" "$issue" "$pr") > "$tmp/ship" || rc=$?
   last=$(awk 'NF { l = $0 } END { print l }' "$tmp/ship")
+  [ "$rc" = 2 ] || ship_retry_clear
   case $rc in
     0)
       # A consult-shin hold is not done: the task stays ready and the next fire merges once a person
@@ -774,8 +794,61 @@ step_ship() {
       review_tasks "$1" "$2" "$rd" || return 1
       done_with "$2" "$last"
       ;;
-    *) log "#$issue: sf-ship: $last (next fire retries)" ;;
+    *)
+      log "#$issue: sf-ship: $last (next fire retries)"
+      ship_retry_note "$last"
+      ;;
   esac
+}
+
+# The count of identical RETRYs lives on the issue as one label, `retry-ship:<count>:<cksum of the
+# reason>`: a label per fire is quiet where a comment per fire is not, and no local file holds it.
+
+# ship_retry_label: print the issue's retry-ship label, or nothing. Returns 1 when labels can't be read.
+ship_retry_label() {
+  sr_names=$(gh issue view "$issue" -R "$repo" --json labels -q '.labels[].name' 2> "$tmp/err") \
+    || { log "#$issue: labels not read: $(first "$tmp/err")"; return 1; }
+  printf '%s\n' "$sr_names" | tr -d "$cr" | sed -n '/^retry-ship:[1-9][0-9]\{0,2\}:[0-9][0-9]*$/{p;q;}'
+}
+
+# ship_retry_clear: a ship that did not answer RETRY ends the streak. Best effort.
+ship_retry_clear() {
+  sr_old=$(ship_retry_label) || return 0
+  [ -n "$sr_old" ] || return 0
+  gh issue edit "$issue" -R "$repo" --remove-label "$sr_old" > /dev/null 2> "$tmp/err" \
+    || log "#$issue: label $sr_old not removed: $(first "$tmp/err")"
+}
+
+# ship_retry_note <reason>: count one more RETRY with this reason. The RETRY_STALL_AFTER-th in a row
+# posts one comment naming the reason (never stops the issue: the cause is not a decision about the
+# PR); a different reason starts the count again. Best effort: a failure is logged and the next fire
+# counts again.
+# shellcheck disable=SC2016 # backticks in the posted text are Markdown
+ship_retry_note() {
+  sr_id=$(printf '%s' "$1" | cksum | cut -d' ' -f1)
+  sr_old=$(ship_retry_label) || return 0
+  sr_n=1
+  case "$sr_old" in
+    retry-ship:*:"$sr_id")
+      sr_n=${sr_old#retry-ship:}
+      sr_n=$((${sr_n%%:*} + 1))
+      ;;
+  esac
+  [ "$sr_n" -le "$RETRY_STALL_AFTER" ] || return 0
+  sr_new=retry-ship:$sr_n:$sr_id
+  if [ "$sr_n" -eq "$RETRY_STALL_AFTER" ]; then
+    sr_marks=$(markers_since_ready "$repo" "$issue") || { log "#$issue: retry stall not posted: timeline not read"; return 0; }
+    if ! printf '%s\n' "$sr_marks" | jq -e --arg id "$sr_id" 'any(.[]; .kind == "retry-stall" and .id == $id)' > /dev/null 2>&1; then
+      printf 'factory: sf-ship answered RETRY on %s fires in a row with the same reason: `%s`. That does not look like it will clear by itself (a machine setup problem, or a required check that never reports). The issue stays ready and the factory keeps retrying; fix the cause, or stop the issue.\n\n<!-- factory:{"kind":"retry-stall","id":"%s"} -->\n' \
+        "$sr_n" "$(consult_field "${1#RETRY: }" | tr -d '`')" "$sr_id" | comment || return 0
+    fi
+  fi
+  gh label create "$sr_new" -R "$repo" --force --description "factory: counts identical sf-ship RETRYs" --color EDEDED > /dev/null 2> "$tmp/err" \
+    || { log "#$issue: label $sr_new not created: $(first "$tmp/err")"; return 0; }
+  set -- --add-label "$sr_new"
+  [ -z "$sr_old" ] || set -- "$@" --remove-label "$sr_old"
+  gh issue edit "$issue" -R "$repo" "$@" > /dev/null 2> "$tmp/err" || log "#$issue: label $sr_new not set: $(first "$tmp/err")"
+  return 0
 }
 
 # queue_debrief <run> <ship task>: debrief + lessons after the merge. The issue is closed, so a
@@ -809,9 +882,9 @@ step_shipped() {
 step_lessons() {
   d=$(find_task debrief)
   if ! dj=$(need_result "$d" debrief); then done_with "$2" "no lessons: $dj"; return; fi
+  db=$(debrief_branch)
+  wt=$(branch_wt "$db")
   if [ "$(rget "$dj" .status)" = debriefed ]; then
-    db=$(debrief_branch)
-    wt=$(branch_wt "$db")
     if [ -n "$wt" ] && [ -z "$(open_pr "$db")" ]; then
       if (cd "$wt" && gantry-gate-evidence) > "$tmp/gate" 2>&1; then
         def=$(default_ref) || return 1
@@ -842,6 +915,22 @@ step_lessons() {
         || { log "friction issue not filed: $(first "$tmp/err")"; return 1; }
       printf '%s\n' "$t" >> "$tmp/titles"
     done < "$tmp/lessons"
+  fi
+  # The docs PR has no review or verify behind it, so sf-ship --debrief merges a docs-only one that
+  # passes its checks under the repo's merge rules, and parks or leaves anything else for the owner
+  # (#160). Still waiting (a check pending, a rebase): the task stays ready and the next fire asks again.
+  if [ "$(rget "$dj" .status)" = debriefed ] && [ -n "$wt" ]; then
+    dpr=$(open_pr "$db") || { log "open PRs for $db not listed"; return 1; }
+    if [ -n "$dpr" ]; then
+      rc=0
+      (cd "$wt" && sf-ship --repo "$repo" --debrief "$issue" "$dpr") > "$tmp/ship" || rc=$?
+      last=$(awk 'NF { l = $0 } END { print l }' "$tmp/ship")
+      case $rc in
+        0) log "#$issue: debrief PR #$dpr: $last" ;;
+        1) log "#$issue: debrief PR #$dpr left for the owner: $last" ;;
+        *) log "#$issue: debrief PR #$dpr: $last (next fire retries)"; return 0 ;;
+      esac
+    fi
   fi
   post_timeline
   done_with "$2" "lessons filed"
@@ -985,6 +1074,23 @@ act_abandon() {
   log "#$issue: Run $run abandoned: $2"
 }
 
+# act_resume <attempt> <cause>: the issue was stopped for an environment or transient cause (not a
+# decision) and its hold has passed: label it ready again, and say so. The label goes first, then the
+# marker that carries the attempt count (the new `ready` label opens a new window, so the marker
+# must come after it); sf-state starts the issue from there. A failed marker leaves the count short
+# by one for that attempt only.
+act_resume() {
+  gh issue edit "$issue" -R "$repo" --add-label ready --remove-label needs-shin > /dev/null 2> "$tmp/err" \
+    || { log "#$issue not resumed: labels not changed: $(first "$tmp/err")"; return 1; }
+  printf 'factory: resuming after a %s stop (attempt %s of 3). The issue is ready again.\n\n<!-- factory:{"kind":"resume","n":%s} -->\n' "$2" "$1" "$1" | comment
+}
+
+# act_exhausted <resumes> <cause>: the same cause stopped the issue after every resume. One comment, then it stays needs-shin.
+# shellcheck disable=SC2016 # backticks in the posted text are Markdown
+act_exhausted() {
+  printf 'factory: the stop recurred after %s resumes (cause: %s), so the factory will not resume it again. It stays `needs-shin`: fix the cause, then label the issue ready.\n\n<!-- factory:{"kind":"resume-exhausted"} -->\n' "$1" "$2" | comment
+}
+
 # common_dir <path>: the real path of the git dir the checkout at <path> shares (empty if unreadable).
 common_dir() { (cd "$1" && cd "$(git rev-parse --git-common-dir)" && pwd -P) 2> /dev/null; }
 # act_cleanup <worktree path>: the issue is closed and its Run over: remove the worktree, and its
@@ -1005,6 +1111,88 @@ act_cleanup() {
   stage cleanup
 }
 
+# apply_depends <result json>: an intake hold names open issues the work needs and no provider (#170).
+# When the fix is only a missing `Depends on` line, add it: append `Depends on #N, #M` to the issue
+# body (the body's own bytes stay as they were), say so in one comment, and take `ready` off and put
+# it back, so the dead Run is history and sf-state's `hold` waits for those issues to close. Applied
+# only when every N is a different OPEN issue (not a pull request) of this repo (at most 5), the issue
+# is `ready` and not `needs-shin`, and the factory has never added such a line to it: one automatic
+# line per issue, so a person who deletes it is not overruled and no loop resets the retry windows.
+# Order: body edit (after a second read finds the body unchanged), then the comment, then the relabel.
+# A fire that died part way resumes from the comment: its marker newer than the last `ready` label
+# plus the line means only the relabel is left. A marker older than that label, or a line with no
+# marker, is not a fire to resume: stop. A body that changed since the first read is left alone.
+# Returns 0 applied, 1 not this shape (the caller stops; $ad_note, when set, replaces its advice),
+# 2 a read or write failed or the body moved (next fire retries).
+apply_depends() {
+  ad_note=
+  ad_json=$1 # kept: the `set --` below reuses the positional parameters
+  ad_nums=$(printf '%s\n' "$ad_json" | jq_lf -r 'if (.depends_on | type) == "array" and (.depends_on | length) >= 1 and (.depends_on | length) <= 5
+      and all(.depends_on[]; type == "number" and . == floor and . > 0)
+    then .depends_on | unique | map(tostring) | join(" ") else empty end') || return 1
+  ad_nums=${ad_nums%"$cr"}
+  [ -n "$ad_nums" ] || return 1
+  ad_line=
+  for ad_n in $ad_nums; do
+    [ "$ad_n" != "$issue" ] || return 1
+    ad_view=$(gh issue view "$ad_n" -R "$repo" --json number,state,url -q '"\(.number) \(.state) \(.url)"' 2> /dev/null | tr -d '\r')
+    # shellcheck disable=SC2086 # three words: number, state, url
+    set -- $ad_view
+    [ "${1:-}" = "$ad_n" ] && [ "${2:-}" = OPEN ] || return 1
+    case "${3:-}" in */issues/"$ad_n") ;; *) return 1 ;; esac
+    ad_line=${ad_line:+$ad_line, }#$ad_n
+  done
+  ad_refs=$ad_line
+  ad_line="Depends on $ad_line"
+  ad_labels=$(gh issue view "$issue" -R "$repo" --json labels -q '[.labels[].name] | join(",")' 2> /dev/null) || return 1
+  case ",${ad_labels%"$cr"}," in
+    *,needs-shin,*) return 1 ;;
+    *,ready,*) ;;
+    *) return 1 ;;
+  esac
+  gh issue view "$issue" -R "$repo" --json body -q .body > "$tmp/ad_body" 2> "$tmp/err" \
+    || { log "#$issue: body not read for the Depends on line: $(first "$tmp/err")"; return 2; }
+  ad_since=$(markers_since_ready "$repo" "$issue") || { log "#$issue: timeline not read for the Depends on line"; return 2; }
+  ad_ever=$(markers_since_ready "$repo" "$issue" all) || { log "#$issue: timeline not read for the Depends on line"; return 2; }
+  ad_pending=false ad_applied=false ad_has=false
+  if printf '%s\n' "$ad_since" | jq -e 'any(.[]; .kind == "depends")' > /dev/null; then ad_pending=true; fi
+  if printf '%s\n' "$ad_ever" | jq -e 'any(.[]; .kind == "depends")' > /dev/null; then ad_applied=true; fi
+  if tr -d '\r' < "$tmp/ad_body" | grep -qxF "$ad_line"; then ad_has=true; fi
+  if [ "$ad_has" = true ] && [ "$ad_pending" = true ]; then
+    : # the comment is there and so is the line: only the relabel is left
+  elif [ "$ad_applied" = true ]; then
+    # shellcheck disable=SC2016 # backticks in the posted text are Markdown
+    ad_note='The factory added a `Depends on` line to this issue once and will not add it again. Fix the dependency by hand, then label the issue ready again.'
+    return 1
+  elif [ "$ad_has" = true ]; then
+    return 1
+  else
+    # The body is written only if it is still what the first read saw: an owner edit in between wins.
+    gh issue view "$issue" -R "$repo" --json body -q .body > "$tmp/ad_body2" 2> "$tmp/err" \
+      || { log "#$issue: body not read again for the Depends on line: $(first "$tmp/err")"; return 2; }
+    cmp -s "$tmp/ad_body" "$tmp/ad_body2" || { log "#$issue: body changed while the Depends on line was prepared; not edited, next fire retries"; return 2; }
+    { cat "$tmp/ad_body"; printf '\n%s\n' "$ad_line"; } > "$tmp/ad_new"
+    gh issue edit "$issue" -R "$repo" --body-file - < "$tmp/ad_new" > /dev/null 2> "$tmp/err" \
+      || { log "#$issue: Depends on line not added: $(first "$tmp/err")"; return 2; }
+    ad_why=$(defuse "$(rget "$ad_json" .reason)")
+    # shellcheck disable=SC2016 # backticks in the posted text are Markdown
+    printf 'factory: the issue needs %s first (%s), so the factory added the line `%s` to the end of the issue body and changed nothing else. It then labels the issue `ready` again, so it starts once those issues close. The factory adds such a line once per issue and will not add it again. To opt out, label the issue `needs-shin` or `icebox`, or close it.\n\n<!-- factory:{"kind":"depends","deps":[%s]} -->\n' \
+      "$ad_refs" "$ad_why" "$ad_line" "$(printf '%s' "$ad_nums" | tr ' ' ',')" | comment || return 2
+  fi
+  gh issue edit "$issue" -R "$repo" --remove-label ready > /dev/null 2> "$tmp/err" \
+    || { log "#$issue: ready not removed after the Depends on line: $(first "$tmp/err")"; return 2; }
+  gh issue edit "$issue" -R "$repo" --add-label ready > /dev/null 2> "$tmp/err" \
+    || gh issue edit "$issue" -R "$repo" --add-label ready > /dev/null 2> "$tmp/err" \
+    || {
+      log "#$issue: ready not put back after the Depends on line: $(first "$tmp/err")"
+      # shellcheck disable=SC2016 # backticks in the posted text are Markdown
+      ad_note='The factory added the `Depends on` line, which is already in the issue body, but could not put the ready label back. Label the issue ready again.'
+      return 1
+    }
+  log "#$issue: added \`$ad_line\` to the body; the issue stays ready"
+  return 0
+}
+
 # act_stop <reason> [run task [dispatch [agent_failed]]]
 act_stop() {
   reason=$1
@@ -1022,13 +1210,13 @@ act_stop() {
       out=$(last_output "$ld")
       orch_worker_stop "$ld" > /dev/null 2>&1 || log "worker of dispatch $ld not stopped"
     fi
-    give_up "$t" "$st" "$reason. Last output: ${out:-none}. To rerun, label the issue ready again."
+    caused transient give_up "$t" "$st" "$reason. Last output: ${out:-none}. To rerun, label the issue ready again."
     return
   fi
   if [ -n "${4:-}" ]; then
     bind "$run" || return 1
     orch_worker_stop "$4" > /dev/null 2>&1 || log "worker of dispatch $4 not stopped"
-    give_up "$t" "$st" "$reason"
+    caused transient give_up "$t" "$st" "$reason"
     return
   fi
   rj=$(result_json "$t")
@@ -1063,7 +1251,15 @@ act_stop() {
       if [ -n "$provider" ] && [ -n "$reset" ]; then
         sf-hold --repo "$repo" "$issue" "$provider" "$reset" >&2
       elif [ -n "$deps" ]; then
-        stop_now "$title needs $deps first ($(rget "$rj" .reason)). Add a \`Depends on $deps\` line to the issue, then label it ready again." >&2
+        ad_rc=0 ad_note=
+        if [ "$st" = intake ]; then apply_depends "$rj" || ad_rc=$?; else ad_rc=1; fi
+        if [ "$ad_rc" = 0 ]; then return 0; fi
+        if [ "$ad_rc" = 2 ]; then return 1; fi
+        if [ -n "$ad_note" ]; then
+          stop_now "$title needs $deps first ($(rget "$rj" .reason)). $ad_note" >&2
+        else
+          stop_now "$title needs $deps first ($(rget "$rj" .reason)). Add a \`Depends on $deps\` line to the issue, then label it ready again." >&2
+        fi
       else
         stop_now "$title hold names no provider and reset, and no depends_on: $(rget "$rj" .reason)" >&2
       fi
@@ -1136,7 +1332,7 @@ while [ $pass -lt 4 ]; do
   # the action itself as a_json, so no jq runs per action.
   # shellcheck disable=SC2016 # jq program
   jq -r --arg nlq "'\"\$nl\"'" '[.[] | select(.action != "hold")] as $t | ($t | tojson),
-    ($t[] | . as $a | [["a_issue", .issue], ["a_action", .action], ["a_run", .run], ["a_task", .task], ["a_pr", .pr], ["a_dispatch", .dispatch], ["a_worktree", .worktree], ["a_reason", .reason], ["a_agent_failed", .agent_failed], ["a_json", ($a | tojson)]]
+    ($t[] | . as $a | [["a_issue", .issue], ["a_action", .action], ["a_run", .run], ["a_task", .task], ["a_pr", .pr], ["a_dispatch", .dispatch], ["a_worktree", .worktree], ["a_reason", .reason], ["a_agent_failed", .agent_failed], ["a_attempt", .attempt], ["a_cause", .cause], ["a_resumes", .resumes], ["a_json", ($a | tojson)]]
       | map(.[0] + "=" + ((.[1] // empty | tostring) // "" | @sh | gsub("\n"; $nlq))) | join(" "))' "$tmp/actions" > "$tmp/todo" || exit 1
   exec 3< "$tmp/todo"
   IFS= read -r todo <&3 || todo=''
@@ -1144,7 +1340,7 @@ while [ $pass -lt 4 ]; do
   if [ "$todo" = '[]' ] || [ "$todo" = "$prev" ]; then break; fi
   prev=$todo
   while IFS= read -r a_eval <&3; do
-    a_issue='' a_action='' a_run='' a_task='' a_pr='' a_dispatch='' a_worktree='' a_reason='' a_agent_failed='' a_json=''
+    a_issue='' a_action='' a_run='' a_task='' a_pr='' a_dispatch='' a_worktree='' a_reason='' a_agent_failed='' a_attempt='' a_cause='' a_resumes='' a_json=''
     a_eval=${a_eval%"$cr"}
     eval "$a_eval"
     a=$a_json
@@ -1161,6 +1357,8 @@ while [ $pass -lt 4 ]; do
       cleanup) act_cleanup "$a_worktree" || arc=$? ;;
       abandon) act_abandon "$a_run" "$a_reason" || arc=$? ;;
       stop) act_stop "$a_reason" "$a_run" "$a_task" "$a_dispatch" "$a_agent_failed" || arc=$? ;;
+      resume) act_resume "$a_attempt" "$a_cause" || arc=$? ;;
+      exhausted) act_exhausted "$a_resumes" "$a_cause" || arc=$? ;;
       *) log "unknown action: $a"; arc=1 ;;
     esac
     [ $arc -eq 0 ] || { trace "action failed: $a"; log "action failed: $a"; exit_status=1; }

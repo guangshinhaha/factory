@@ -199,6 +199,149 @@ test_a_repeated_start_keeps_one_dispatch_and_a_lost_start_is_requested_again() {
   assert_eq "$n" "$(comments_count)" "comments after a refused start"
 }
 
+test_a_fire_that_overlaps_the_first_fires_dispatch_window_does_not_request_the_dispatch_again() {
+  in_process
+  run_with_intake
+  FACTORY_T3_LOST_GRACE=300
+  d=$(orch_worker_start "$it" claude sonnet "path:$TEST_TMP/app" "$run" | jq -r '.result.dispatchId')
+  # The second fire lists threads before the first fire's delegate_task made one: the marker is seconds old.
+  : > "$REQUESTS"
+  n=$(comments_count)
+  next_process
+  assert_eq '[]' "$(orch_inbox "$run" | jq -c .result.messages)" "inbox inside the grace"
+  assert_eq "" "$(requests_of dispatch)" "a second request inside the grace"
+  assert_eq "$n" "$(comments_count)" "redispatch markers inside the grace"
+  # A start that stays lost past the grace is asked for again, so a crash still converges.
+  FACTORY_T3_LOST_GRACE=0
+  next_process
+  orch_inbox "$run" > /dev/null
+  assert_eq 1 "$(requests_of dispatch | wc -l | tr -d ' ')" "request after the grace"
+  assert_eq "$d" "$(requests_of dispatch | jq -r .dispatch.id)" "same dispatch id"
+}
+
+# The grace runs from the newest marker: after a redispatch, the next fire waits again (#183).
+test_a_second_fire_does_not_redispatch_while_the_first_redispatch_has_no_thread_yet() {
+  in_process
+  run_with_intake
+  d=$(orch_worker_start "$it" claude sonnet "path:$TEST_TMP/app" "$run" | jq -r '.result.dispatchId')
+  # The dispatch marker is old: a start lost long ago.
+  sed -i.bak 's/"created_at":"[^"]*"/"created_at":"2020-01-01T00:00:00Z"/' "$GH_SIM/comments.jsonl"
+  FACTORY_T3_LOST_GRACE=300
+  : > "$REQUESTS"
+  next_process
+  orch_inbox "$run" > /dev/null
+  assert_eq 1 "$(requests_of dispatch | wc -l | tr -d ' ')" "fire A's request"
+  : > "$REQUESTS"
+  next_process
+  orch_inbox "$run" > /dev/null
+  assert_eq "" "$(requests_of dispatch)" "fire B's request while A's redispatch has no thread yet"
+  assert_eq 1 "$(posted_of redispatch | grep -c "\"dispatch\":\"$d\"")" "redispatch markers"
+}
+
+# A created_at with a fraction or a +00:00 offset is read, not an error that stops the fire (#183).
+test_a_dispatch_marker_time_with_a_fraction_or_offset_is_read() {
+  in_process
+  run_with_intake
+  orch_worker_start "$it" claude sonnet "path:$TEST_TMP/app" "$run" > /dev/null
+  FACTORY_T3_LOST_GRACE=300
+  for at in 2020-01-01T00:00:00.123Z 2020-01-01T00:00:00+00:00 2020-01-01T00:00:00.5+00:00; do
+    sed -i.bak "s/\"created_at\":\"[^\"]*\"/\"created_at\":\"$at\"/" "$GH_SIM/comments.jsonl"
+    : > "$REQUESTS"
+    next_process
+    orch_inbox "$run" > /dev/null || fail "inbox not read with created_at $at"
+    assert_eq 1 "$(requests_of dispatch | wc -l | tr -d ' ')" "request with created_at $at"
+    unset FACTORY_T3_CACHE
+  done
+}
+
+test_two_fires_that_both_find_a_dispatch_lost_after_the_grace_ask_for_it_once() {
+  in_process
+  run_with_intake
+  d=$(orch_worker_start "$it" claude sonnet "path:$TEST_TMP/app" "$run" | jq -r '.result.dispatchId')
+  sed -i.bak 's/"created_at":"[^"]*"/"created_at":"2020-01-01T00:00:00Z"/' "$GH_SIM/comments.jsonl"
+  FACTORY_T3_LOST_GRACE=300
+  (
+    tmp=$TEST_TMP/fireB
+    mkdir -p "$tmp"
+    unset FACTORY_T3_CACHE
+    FACTORY_T3_REQUESTS=$TEST_TMP/fireB.jsonl
+    t3_records
+    (
+      tmp=$TEST_TMP/fireA
+      mkdir -p "$tmp"
+      unset FACTORY_T3_CACHE
+      FACTORY_T3_REQUESTS=$TEST_TMP/fireA.jsonl
+      orch_inbox "$run" > /dev/null
+    )
+    orch_inbox "$run" > /dev/null 2>&1
+  )
+  assert_eq 1 "$(wc -l < "$TEST_TMP/fireA.jsonl" | tr -d ' ')" "fire A's requests"
+  [ ! -s "$TEST_TMP/fireB.jsonl" ] || fail "fire B asked for $d too: $(cat "$TEST_TMP/fireB.jsonl")"
+}
+
+test_a_fire_that_lost_the_start_does_not_flip_the_running_task_back_to_ready() {
+  in_process
+  run_with_intake
+  d1=$(orch_worker_start "$it" claude sonnet "path:$TEST_TMP/app" "$run" | jq -r '.result.dispatchId')
+  result_marker "$d1" "$GO" failed
+  # Fires A and B both read the failed task; A readies and starts d2, then B (stale) readies and tries.
+  (
+    tmp=$TEST_TMP/fireB
+    mkdir -p "$tmp"
+    unset FACTORY_T3_CACHE
+    FACTORY_T3_REQUESTS=$TEST_TMP/fireB.jsonl
+    t3_records
+    (
+      tmp=$TEST_TMP/fireA
+      mkdir -p "$tmp"
+      unset FACTORY_T3_CACHE
+      FACTORY_T3_REQUESTS=$TEST_TMP/fireA.jsonl
+      orch_task_ready "$it" > /dev/null
+      orch_worker_start "$it" claude sonnet "path:$TEST_TMP/app" "$run" > /dev/null
+    )
+    orch_task_ready "$it" > /dev/null
+    orch_worker_start "$it" claude sonnet "path:$TEST_TMP/app" "$run" > /dev/null 2>&1 || :
+  )
+  d2=$it.d2
+  assert_eq 1 "$(wc -l < "$TEST_TMP/fireA.jsonl" | tr -d ' ')" "fire A's requests"
+  [ ! -s "$TEST_TMP/fireB.jsonl" ] || fail "fire B requested a dispatch too"
+  next_process
+  assert_eq dispatched "$(orch_task_list "$run" | jq -r '.result.tasks[0].status')" "task after the stale ready"
+  # d2 reports success: the task completes, so no third dispatch follows.
+  result_marker "$d2" "$GO"
+  next_process
+  assert_eq completed "$(orch_task_list "$run" | jq -r '.result.tasks[0].status')" "task after d2's result"
+}
+
+test_two_fires_that_both_read_a_task_as_ready_dispatch_it_once() {
+  in_process
+  run_with_intake
+  # Fire B reads the records while the task is ready, then fire A starts it, then B tries.
+  (
+    tmp=$TEST_TMP/fireB
+    mkdir -p "$tmp"
+    unset FACTORY_T3_CACHE
+    FACTORY_T3_REQUESTS=$TEST_TMP/fireB.jsonl
+    t3_records
+    (
+      tmp=$TEST_TMP/fireA
+      mkdir -p "$tmp"
+      unset FACTORY_T3_CACHE
+      FACTORY_T3_REQUESTS=$TEST_TMP/fireA.jsonl
+      orch_worker_start "$it" claude sonnet "path:$TEST_TMP/app" "$run" > /dev/null
+    )
+    st=0
+    orch_worker_start "$it" claude sonnet "path:$TEST_TMP/app" "$run" > /dev/null 2> "$TEST_TMP/b.err" || st=$?
+    echo "$st" > "$TEST_TMP/b.status"
+  )
+  assert_eq 1 "$(wc -l < "$TEST_TMP/fireA.jsonl" | tr -d ' ')" "fire A's requests"
+  assert_eq 1 "$(cat "$TEST_TMP/b.status")" "fire B's status"
+  assert_contains "$(cat "$TEST_TMP/b.err")" "was taken by another fire"
+  [ ! -s "$TEST_TMP/fireB.jsonl" ] || fail "fire B requested the dispatch too: $(cat "$TEST_TMP/fireB.jsonl")"
+  next_process
+  assert_eq 1 "$(dispatch_count "$it")" "dispatches of the task"
+}
+
 test_stop_and_send_are_requests_and_a_finished_thread_needs_no_stop() {
   in_process
   run_with_intake
@@ -253,6 +396,20 @@ test_t3_a_fresh_issue_gets_one_run_with_intake_and_a_dispatch_request() {
   assert_eq 1 "$(runs_count)" "Runs after a second fire"
   assert_eq 2 "$(t3_q '.tasks | length')" "tasks after a second fire"
   assert_eq 1 "$(requests_of dispatch | wc -l | tr -d ' ')" "dispatch requests on the second fire"
+  assert_eq 1 "$(dispatch_count "$(id_of intake)")" "intake dispatches"
+}
+
+test_t3_a_second_fire_inside_the_dispatch_window_requests_nothing() {
+  world
+  FACTORY_T3_LOST_GRACE=300
+  acts
+  assert_eq dispatched "$(status_of intake)" "intake"
+  assert_eq 1 "$(requests_of dispatch | wc -l | tr -d ' ')" "the first fire's request"
+  # A timer fire and a wake fire overlap: the second lists threads before the first made one.
+  : > "$REQUESTS"
+  acts
+  acts
+  assert_eq "" "$(requests_of dispatch)" "dispatch requests of the overlapping fires"
   assert_eq 1 "$(dispatch_count "$(id_of intake)")" "intake dispatches"
 }
 
@@ -520,4 +677,12 @@ test_t3_a_thread_that_never_appears_is_stopped_after_its_requests_run_out() {
   acts
   assert_eq failed "$(status_of intake)" "intake"
   assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" "worker stopped without reporting, again after a nudge"
+}
+
+test_the_foreman_skill_rechecks_live_threads_before_each_dispatch() {
+  # The skill is prose for a model, so this only pins the instruction's presence (#183), not the model's following it.
+  skill=$(cat "$FACTORY_ROOT/skills/foreman/SKILL.md")
+  assert_contains "$skill" '`titleContains` `[<dispatch id>]`' "the pre-dispatch thread check"
+  assert_contains "$skill" "immediately before each dispatch" "the check's timing"
+  case $skill in *"Fires never overlap"*) fail "the skill still says fires never overlap" ;; esac
 }

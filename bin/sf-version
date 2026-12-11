@@ -1,0 +1,37 @@
+#!/bin/sh
+# sf-version: say so when the installed factory plugin is behind the one on main (#190).
+# Usage: sf-version
+# Reads this plugin's version from .claude-plugin/plugin.json and main's from GitHub (one `gh api`
+# call, no model call). It only warns: it never updates, because an update changes the code the live
+# factory runs. SF_PLUGIN_REPO overrides the repo main's version is read from (tests).
+#
+# Prints one line when installed is behind:
+#   version: factory plugin <installed> is behind <latest> on main; update: claude plugin marketplace update factory && claude plugin update factory@factory
+# and nothing when it is current or ahead, or when either version can't be read (an unreachable
+# GitHub is no reason to warn or fail). Always exit 0.
+set -u
+
+me=sf-version
+root=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=lib/factory.sh
+. "$root/lib/factory.sh"
+command -v jq > /dev/null 2>&1 || exit 0
+
+installed=$(jq -r '.version // empty' "$root/.claude-plugin/plugin.json" 2> /dev/null) || exit 0
+installed=${installed%"$cr"}
+latest=$(gh api -H "Accept: application/vnd.github.raw" "repos/${SF_PLUGIN_REPO:-guangshinhaha/factory}/contents/.claude-plugin/plugin.json" 2> /dev/null \
+  | jq -r '.version // empty' 2> /dev/null) || exit 0
+latest=${latest%"$cr"}
+
+# semver: x.y.z, digits only.
+semver() { printf '%s\n' "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; }
+semver "$installed" && semver "$latest" || exit 0
+
+# behind: installed < latest, field by field.
+if awk -v a="$installed" -v b="$latest" 'BEGIN {
+  split(a, x, "."); split(b, y, ".")
+  for (i = 1; i <= 3; i++) { if (x[i] + 0 < y[i] + 0) exit 0; if (x[i] + 0 > y[i] + 0) exit 1 }
+  exit 1 }'; then
+  echo "version: factory plugin $installed is behind $latest on main; update: claude plugin marketplace update factory && claude plugin update factory@factory"
+fi
+exit 0

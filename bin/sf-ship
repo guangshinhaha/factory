@@ -2,7 +2,11 @@
 # sf-ship: the factory's merge exit. Reruns the evidence gate and verdict check itself, then per
 # the base branch's `shinstack-mode` either merges (auto) or marks the PR ready for review and
 # leaves it (supervised, manual, or no declaration).
-# Usage: sf-ship [--repo owner/repo] <issue> <pr>
+# Usage: sf-ship [--repo owner/repo] [--debrief] <issue> <pr>
+# --debrief: the PR is a debrief's docs PR (no review or verify ran on it, #160). It skips the
+#     verdict and review gates, holds for the owner unless every changed path is under docs/solutions/
+#     (and the usual merge rules and gates in step 4 pass), and a stop is only reported: the closed
+#     issue gets no stop comment and no label, and the last line is still `STOPPED: <reason>`.
 # Run it in the PR branch's worktree, checked out at the PR head with a clean tree.
 #
 # Steps:
@@ -35,7 +39,8 @@
 #     no required checks reported when the wait runs out: try the merge, so gh's refusal (a
 #     required review, say) stops.
 #  6. Conflicting or behind its base: the first time since the issue was last labelled ready,
-#     rebase onto origin/<base> (never merge), push through `gantry-gate-evidence
+#     rebase onto origin/<base> (never merge; no git committer identity or a rebase that fails
+#     without a conflict is a retry, #184), push through `gantry-gate-evidence
 #     --force-with-lease`, comment a rebase marker on the issue, exit 3 so review and verify
 #     rerun on the new head. A second time, or a rebase with conflicts: stop. BEHIND counts as a
 #     conflict, so a base that moves twice during review stops the issue.
@@ -44,9 +49,12 @@
 #     head (gantry#134: a title/body edit can start a skipped run that hides required checks),
 #     wait again and retry the merge; refused again: stop with gh's refusal text. The run's
 #     attempt count on GitHub records the rerun, so it happens once per head across fires.
+#     A required check still pending, or a ci.yml run still going at the head (the real run behind a skipped draft run, #191) is
+#     pending in step 5 and makes a refusal a retry (exit 2), never a stop or a rerun.
 #
-#     Also when the PR reads clean but origin/<base> changed a file the PR changed since it forked
-#     (a clean merge can still duplicate content): same rebase, REREVIEW names the files (#76).
+#     File overlap alone decides nothing (#213): a PR GitHub reads as clean ships pinned to its head even
+#     when origin/<base> changed a file the PR changed, and the base's own CI is the net after the merge.
+#     A stop for a conflict names the files both sides changed.
 #
 # Stopping runs sf-stop, so the issue ends `needs-shin` with the reason.
 # A consult hold prints `HELD: consult-shin` just before `PARKED`; sf-act then keeps the Run in ship.
@@ -69,7 +77,12 @@ if [ "${1:-}" = --repo ]; then
   repo=$2
   shift 2
 fi
-[ $# -eq 2 ] || usage_error "usage: sf-ship [--repo owner/repo] <issue> <pr>"
+debrief=
+if [ "${1:-}" = --debrief ]; then
+  debrief=1
+  shift
+fi
+[ $# -eq 2 ] || usage_error "usage: sf-ship [--repo owner/repo] [--debrief] <issue> <pr>"
 issue=$1
 pr=$2
 is_number "$issue" || usage_error "issue [$issue] is not a number"
@@ -90,6 +103,11 @@ retry() {
 }
 
 stop() {
+  if [ -n "$debrief" ]; then
+    echo "$me: debrief PR #$pr not shipped: $1" >&2
+    echo "STOPPED: $1"
+    exit 1
+  fi
   sh "$bindir/sf-stop" --repo "$repo" --pr "$pr" "$issue" "$1" >&2 || echo "$me: sf-stop failed; fail the ship task so sf-state owes the stop" >&2
   echo "STOPPED: $1"
   exit 1
@@ -158,12 +176,13 @@ run_gate() {
 # shellcheck disable=SC2086 # $bug is empty or one flag
 run_gate gantry-gate-evidence $bug \
   || stop "evidence gate failed: $(tr '\n' ' ' < "$tmp/gate")"
-run_gate gantry-verdict-check --pr "$pr" --repo "$repo" --no-label \
+[ -n "$debrief" ] || run_gate gantry-verdict-check --pr "$pr" --repo "$repo" --no-label \
   || stop "verdict check failed: $(tr '\n' ' ' < "$tmp/gate")"
 
 # A review must have run at this head: a trusted comment naming the head with a `Covered:` line
 # and a `Findings:` line (the review station's), or sf-act's `Codex review not run: <reason>`.
 # The DAG's order alone isn't proof: a task can be completed by hand.
+if [ -z "$debrief" ]; then
 gh api "repos/$repo/issues/$pr/comments" --paginate > "$tmp/comments" \
   || retry "comments of PR #$pr not read (gh api failed)"
 reviewed=$(jq -s --arg head "$head" '
@@ -174,6 +193,7 @@ reviewed=$(jq -s --arg head "$head" '
   "$tmp/comments" 2> /dev/null) || retry "comments of PR #$pr not read: gh api printed no JSON array"
 reviewed=${reviewed%"$cr"}
 [ "$reviewed" = true ] || stop "no review for PR #$pr head $head: no trusted comment naming the head with Covered: and Findings: lines, or Codex review not run: <reason>"
+fi
 
 # --- 4. Mode from the base branch --------------------------------------------------------------
 git fetch -q origin "$base" 2> "$tmp/fetch" || retry "origin/$base not fetched: $(tr '\n' ' ' < "$tmp/fetch")"
@@ -256,6 +276,20 @@ merge_hold() {
   # git still quotes a name with a quote or control character in it; no gate could match that.
   if grep -q "$(printf '\t')\"" "$tmp/changed"; then
     hold="the PR changes a file whose name can't be checked against the gates" && return 0
+  fi
+  # A debrief PR is merged without review or verify, so only notes under docs/solutions/ qualify.
+  if [ -n "$debrief" ] && awk -F '\t' '$2 !~ /^docs\/solutions\// { found = 1 } END { exit !found }' "$tmp/changed"; then
+    hold="the debrief PR changes paths outside docs/solutions/" && return 0
+  fi
+  # ... and only as regular, non-executable files added or modified: a symlink, gitlink, type change,
+  # deletion or mode change could reach outside the notes. Raw lines are `:<old mode> <new mode> ... <status>`.
+  if [ -n "$debrief" ]; then
+    [ -s "$tmp/changed" ] || { hold="the debrief PR changes nothing, so there is nothing to merge" && return 0; }
+    git -c core.quotePath=false diff --raw --no-renames "$fork" "$start_head" > "$tmp/raw" \
+      || retry "file modes of $start_head not listed (git diff --raw failed)"
+    odd=$(awk -F '\t' '{ split($1, f, " "); st = f[5]
+      if (!((st == "A" && f[1] == ":000000" && f[2] == "100644") || (st == "M" && f[1] == ":100644" && f[2] == "100644"))) print $2 }' "$tmp/raw" | head -1)
+    [ -z "$odd" ] || { hold="the debrief PR changes $odd, which is not a regular non-executable file added or modified" && return 0; }
   fi
   [ -s "$bindir/../lib/merge-gates" ] || { hold="the factory's gate list (lib/merge-gates) is missing" && return 0; }
   cat "$bindir/../lib/merge-gates" > "$tmp/gates"
@@ -434,13 +468,16 @@ wait_mergeable() {
 
     # With nothing required, other checks can be green while CI is skipped (a draft run) or not
     # started, so ci.yml itself must have a successful run at this head.
+    # With checks required, a run of ci.yml still going is pending too: gh can list an earlier
+    # skipped draft run under the same check name and hide it (#191). Only a running run counts then.
     ci=proven
-    if [ "$none_required" = 1 ] && [ -z "$failed" ] && ci_on_prs; then
+    if [ -z "$failed" ] && ci_on_prs; then
       gh run list -R "$repo" --workflow ci.yml --commit "$start_head" --limit 20 --json databaseId,attempt,status,conclusion > "$tmp/ci" 2> "$tmp/checks.err" \
         || retry "ci runs of $start_head not listed: $(tr '\n' ' ' < "$tmp/checks.err")"
       ci=$(jq -r 'if any(.[]; .status != "completed") then "running" elif any(.[]; .conclusion == "success") then "proven" else "none" end' "$tmp/ci" 2> /dev/null) \
         || retry "ci runs of $start_head not listed: gh run list printed no JSON array"
       ci=${ci%"$cr"}
+      [ "$none_required" = 1 ] || [ "$ci" = running ] || ci=proven
     fi
 
     if [ "$mergeable" = UNKNOWN ] || [ "$merge_state" = UNKNOWN ]; then
@@ -467,9 +504,9 @@ wait_mergeable() {
   done
 }
 
-# --- 6. Conflict, or base moved on a shared file: rebase once ------------------------------------------------------------------
-# base_overlap: print the files both the PR (since it forked) and origin/<base> (since then) changed.
-# A clean merge of those can still duplicate content, and the review and CI ran before it (#76).
+# --- 6. Conflict: rebase once ------------------------------------------------------------------
+# base_overlap: print the files both the PR (since it forked) and origin/<base> (since then) changed,
+# to name them when a conflict stops or a rebase is asked for. It never decides to rebase (#213).
 base_overlap() {
   git fetch -q origin "$base" 2> "$tmp/fetch" || retry "origin/$base not fetched: $(tr '\n' ' ' < "$tmp/fetch")"
   fork=$(git merge-base "$start_head" "origin/$base") || retry "merge base of $start_head and origin/$base not read (git merge-base failed)"
@@ -484,15 +521,21 @@ rebase_once() {
   [ -z "${1:-}" ] || shared=$(defuse "$1")
   marks=$(markers_since_ready "$repo" "$issue") || retry "timeline of #$issue not read (gh api failed)"
   if printf '%s\n' "$marks" | jq -e 'any(.[]; .kind == "rebase")' > /dev/null; then
-    [ -z "$shared" ] || stop "PR #$pr and $base both changed $shared, again after one rebase"
+    [ -z "$shared" ] || stop "PR #$pr conflicts with $base again after one rebase; both changed: $shared"
     stop "PR #$pr conflicts with $base again after one rebase"
   fi
   git fetch -q origin "$base" 2> "$tmp/fetch" || retry "origin/$base not fetched: $(tr '\n' ' ' < "$tmp/fetch")"
+  # A rebase commits, so it needs a committer identity: a machine without one is a setup problem for
+  # the owner to fix once, not a decision about this PR, so the issue stays ready and retries (#184).
+  git var GIT_COMMITTER_IDENT > /dev/null 2>&1 \
+    || retry "setup: git has no committer identity here, so PR #$pr cannot be rebased; run: git config --global user.name \"<name>\" && git config --global user.email \"<email>\""
   if ! git rebase -q "origin/$base" > "$tmp/rebase" 2>&1; then
     files=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
     git rebase --abort > /dev/null 2>&1 || :
     git reset -q --hard "$start_head" 2> /dev/null || :
-    stop "rebase of PR #$pr onto $base conflicts in: ${files:-$(tr '\n' ' ' < "$tmp/rebase")}"
+    # No conflicting file: the rebase failed for another reason (git's own words, first line only).
+    [ -n "$files" ] || retry "rebase of PR #$pr onto $base failed without a conflict: $(head -n 1 "$tmp/rebase")"
+    stop "rebase of PR #$pr onto $base conflicts in: $files"
   fi
   new_head=$(git rev-parse HEAD)
   note=
@@ -528,10 +571,10 @@ rebase_once() {
 # --- 7. Merge ----------------------------------------------------------------------------------
 reran=0
 while :; do
-  wait_mergeable || rebase_once
-  # Clean, but origin/<base> moved on files this PR also changed: rebase and rerun the gates at the new head.
-  overlap=$(base_overlap) || exit $?
-  [ -z "$overlap" ] || rebase_once "$overlap"
+  if ! wait_mergeable; then
+    overlap=$(base_overlap) || exit $?
+    rebase_once "$overlap"
+  fi
   labels=$(gh issue view "$issue" -R "$repo" --json labels -q '[.labels[].name] | join(",")') \
     || retry "labels of #$issue not read (gh issue view failed)"
   if consult_held "$labels"; then
@@ -551,6 +594,12 @@ while :; do
   if [ "$status" -eq 0 ]; then
     retry "gh pr merge exited 0 but PR #$pr reads back $state"
   fi
+  # A required check still pending is a timing race, not a policy refusal: retry next fire (#191).
+  read_checks "$tmp/required" --required
+  req_pending=$(jq -r '[.[] | select(.bucket == "pending") | .name] | join(", ") | sub("\n+$"; "")' "$tmp/required") \
+    || retry "required checks of PR #$pr not read: gh pr checks printed no JSON array"
+  req_pending=${req_pending%"$cr"}
+  [ -z "$req_pending" ] || retry "merge refused while required checks are pending ($req_pending): $refusal"
   # gantry#134 workaround, once per head: the newest ci.yml run for the head that is green or
   # already rerun (attempt > 1). GitHub keeps the attempt count, so "once" holds across fires.
   gh run list -R "$repo" --workflow ci.yml --commit "$start_head" --limit 20 --json databaseId,attempt,status,conclusion > "$tmp/runs" \
@@ -558,14 +607,24 @@ while :; do
   run=$(jq -r '[.[] | select(.conclusion == "success" or .attempt > 1)] | first // empty | "\(.databaseId) \(.attempt) \(.status)"' "$tmp/runs") \
     || retry "ci runs of $start_head not listed: gh run list printed no JSON array"
   run=${run%"$cr"}
-  [ -n "$run" ] || stop "merge refused: $refusal"
+  # A run still going (the real one behind a skipped draft run, #191) makes the refusal a timing
+  # race: retry next fire, never stop and never rerun.
+  going=$(jq -r '[.[] | select(.status != "completed")] | first // empty | .databaseId' "$tmp/runs") \
+    || retry "ci runs of $start_head not listed: gh run list printed no JSON array"
+  going=${going%"$cr"}
+  if [ -z "$run" ]; then
+    [ -z "$going" ] || retry "merge refused while ci run $going is still running: $refusal"
+    stop "merge refused: $refusal"
+  fi
   # shellcheck disable=SC2086 # three words: id, attempt, status
   set -- $run
   # reran: this process already reran it, even if GitHub's list still lags at attempt 1.
   if [ "$2" -gt 1 ] || [ "$reran" = 1 ]; then
     [ "$3" = completed ] || retry "merge refused while ci run $1 reruns: $refusal"
+    [ -z "$going" ] || retry "merge refused while ci run $going is still running: $refusal"
     stop "merge refused: $refusal"
   fi
+  [ -z "$going" ] || retry "merge refused while ci run $going is still running: $refusal"
   echo "$me: merge refused ($refusal); rerunning green ci run $1 once (gantry#134)" >&2
   gh run rerun "$1" -R "$repo" > /dev/null 2>&1 || retry "ci run $1 not rerun (gh run rerun failed)"
   reran=1

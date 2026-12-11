@@ -55,7 +55,9 @@ world() {
   SHINSTACK_ROOT=$TEST_TMP/shinstack
   GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
   FACTORY_ACT_LOG=$TEST_TMP/act.log
-  export FACTORY_ACT_LOG FAKE_FIXTURES GH_SIM FACTORY_T3_THREADS FACTORY_T3_REQUESTS SHINSTACK_ROOT GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+  # A dispatch with no thread is asked for again at once in most tests; the grace is tested on its own (#183).
+  FACTORY_T3_LOST_GRACE=0
+  export FACTORY_T3_LOST_GRACE FACTORY_ACT_LOG FAKE_FIXTURES GH_SIM FACTORY_T3_THREADS FACTORY_T3_REQUESTS SHINSTACK_ROOT GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
   mkdir -p "$FAKE_FIXTURES/gh" "$FAKE_FIXTURES/gantry-gate-evidence" "$GH_SIM/fail" "$TEST_TMP/bin" "$SHINSTACK_ROOT/playbooks"
   for p in feature bug-fix refactoring opening-a-pr ship plan; do echo "# $p" > "$SHINSTACK_ROOT/playbooks/$p.md"; done
   echo '{"total":0,"threads":[]}' > "$THREADS"
@@ -85,7 +87,7 @@ world() {
   open_pr debrief-app-7 ''
 }
 
-issues() { printf '%s\n' "$1" | fixture gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body; }
+issues() { printf '%s\n' "$1" | fixture gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body,updatedAt; }
 prs() { printf '%s\n' "$1" | fixture gh pr list -R "$REPO" --state open --limit 1000 --json number,headRefName,isCrossRepository,statusCheckRollup; }
 timeline() { printf '%s\n' "$1" | fixture gh api "repos/$REPO/issues/7/timeline" --paginate; }
 # open_pr <branch> <number or empty>: sf-act's `gh pr list --head` lookup (the fake skips -q).

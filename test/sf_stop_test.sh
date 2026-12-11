@@ -284,6 +284,32 @@ test_bad_arguments_exit_2_without_calling_gh() {
   assert_eq 0 "$(count_calls "gh ")" "gh calls"
 }
 
+# A cause is the only thing that lets sf-state resume a stop (#184): it lands in the marker, and a
+# stop without one keeps the plain marker.
+test_a_cause_goes_into_the_stop_marker_and_the_comment_says_it_resumes() {
+  world
+  sf_stop --cause transient 7 "review agent ended with outcome=failure" > /dev/null
+  assert_contains "$(fake_stdin)" '<!-- factory:{"kind":"stop","cause":"transient"} -->'
+  assert_contains "$(fake_stdin)" "labels the issue ready again after about 30 minutes, up to 3 times"
+  assert_called "gh issue edit 7 -R $REPO --add-label needs-shin --remove-label ready"
+}
+
+test_a_stop_without_a_cause_says_it_does_not_retry() {
+  world
+  sf_stop 7 "verdict check failed" > /dev/null
+  assert_contains "$(fake_stdin)" "does not retry on its own"
+  case "$(fake_stdin)" in *'"cause"'*) fail "a decision's stop names a cause" ;; esac
+}
+
+test_an_unknown_cause_is_a_usage_error() {
+  world
+  status=0
+  sf_stop --cause decision 7 "reason" > /dev/null 2> "$TEST_TMP/err" || status=$?
+  assert_eq 2 "$status" "exit status"
+  assert_contains "$(cat "$TEST_TMP/err")" "cause [decision] is not environment or transient"
+  assert_eq 0 "$(count_calls "gh issue")" "gh calls"
+}
+
 # sf-state (#19) owes a stop on a non-ready, unparked issue with a dead Run until needs-shin
 # lands, so sf-stop must add needs-shin even when ready is already gone.
 test_needs_shin_is_added_when_ready_is_already_gone() {

@@ -21,6 +21,9 @@
 #   {"action":"retry","issue":N,"run":R,"task":T}        the agent of dispatched task T ended with outcome=failure and no
 #                                                        report (no escalation names it), not yet retried
 #     ... stop ... ,"task":T,"agent_failed":true}        its retry's agent failed too: sf-act stops, with the agent's last output
+#   {"action":"resume","issue":N,"attempt":K,"cause":C} a stop marker names cause C (environment or transient), 30
+#                                                        minutes have passed and K <= 3: label it ready again
+#   {"action":"exhausted","issue":N,"resumes":3,"cause":C}  that cause stopped it after 3 resumes: one comment
 #   {"action":"hold","issue":N,"reason":S}               a `Depends on #M` issue is still open
 #   {"action":"abandon","issue":N,"run":R,"reason":S}    issue N closed before its live Run merged (no debrief)
 #   {"action":"cleanup","issue":N,"worktree":W}          closed issue N has no live Run, and W, a worktree the factory
@@ -31,12 +34,15 @@
 # Otherwise a closed issue's live Run gets `advance` only, for a ready `debrief` or `lessons` task
 # (they run after the merge closed the issue), or a ready `ship` task (a fire died after the merge).
 #
-# FACTORY_STATE_SUMMARY=<file>, if set, also gets {"free":F,"starts":S,"live":L,"checks":C,"acts":A}:
+# FACTORY_STATE_SUMMARY=<file>, if set, also gets {"free":F,"starts":S,"live":L,"checks":C,"acts":A,"idle":I}:
 # slots left free after this fire's actions, the number of `start` actions, the repo's live Runs,
 # its open factory PRs (`<repo>-N`, `<repo>-N-*` or `debrief-<repo>-N`) with a check still pending,
 # and the actions that are not `hold`. A Run waiting only on the owner (a `consult-shin` issue whose
 # one open task is its ready ship) counts in neither live nor acts, and nor does its ship action. sf-triage reads free and starts to tell an empty queue;
-# sf-heartbeat reads live, checks and acts to pick the foreman's interval (#161).
+# sf-heartbeat reads live, checks and acts to pick the foreman's interval (#161). I is one line, or "" : when slots
+# are free, nothing starts and ready issues are held, it names the open issues that hold the most of them (up to
+# three, roots of the `Depends on` chains) and whether each waits on a human (needs-shin, hands-on, live-check)
+# or a station (#214).
 #
 # Facts read: open issues (one `gh issue list`, never the search API), each ready issue's
 # timeline (the last `ready` label event, and factory marker comments after it), open PRs,
@@ -48,16 +54,15 @@ set -eu
 FACTORY_MAX_RUNS_DEFAULT=4
 FACTORY_CONCURRENCY_DEFAULT=2
 
-die() {
-  echo "sf-state: $*" >&2
-  exit 1
-}
-
-command -v jq > /dev/null 2>&1 || die "jq not found on PATH"
+me=sf-state
 
 root=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=lib/factory.sh
+. "$root/lib/factory.sh"
 # shellcheck source=lib/orch.sh
 . "$root/lib/orch.sh"
+
+command -v jq > /dev/null 2>&1 || die "jq not found on PATH"
 
 repo=${1:-}
 if [ -z "$repo" ]; then
@@ -97,7 +102,7 @@ trap 'rm -rf "$tmp"' EXIT
 cr=$(printf '\r')
 
 # Open issues, once. `--label`/`--search` would go through the search API (shinfactory#175).
-gh issue list -R "$repo" --state open --limit 1000 --json number,labels,body > "$tmp/issues.json" \
+gh issue list -R "$repo" --state open --limit 1000 --json number,labels,body,updatedAt > "$tmp/issues.json" \
   || die "open issues not listed (gh issue list failed)"
 # One pass over the list checks it whole: one JSON array (slurped: exactly one document), every number a
 # whole number up to 2^53-1 (jq calls NaN and 1e1000 numbers, so type alone is no check), under gh's
@@ -217,7 +222,8 @@ done < "$tmp/page.rows"
 orch_worktree_ps > "$tmp/worktrees.raw" \
   || die "worktrees not listed"
 # Timelines: every ready issue, plus every open issue that is neither ready nor parked
-# (needs-shin, icebox) but has a factory Run, since a dead Run there still owes a stop.
+# (needs-shin, icebox) but has a factory Run, since a dead Run there still owes a stop, plus every
+# recently updated needs-shin issue (`shin`), which a cause-tagged stop may resume.
 # A ready issue must have a `ready` label event: without one there is no attempt boundary.
 # One pass checks the worktrees (exactly one document) and prints the worktree array as the first line,
 # then one "<number> ready|run" line per timeline to read. An error before the first line is the
@@ -228,8 +234,13 @@ if ! jq -rsc --arg repo "$repo" --slurpfile runs "$tmp/runs.jsonl" --slurpfile i
   (($repo | ascii_downcase) as $r
   | [$runs[] | .objective | ascii_downcase] as $objs
   | $issues[0][] | .number as $n | [.labels[].name] as $l
-  | select(($l | index("needs-shin") | not) and ($l | index("icebox") | not))
-  | if $l | index("ready") then "\($n) ready"
+  | if $l | index("icebox") then empty
+    elif $l | index("needs-shin") then
+      # A stop made for an environment or transient cause is resumed (#184). Only an issue touched in the
+      # last 6 hours can be (a resume or the stop itself touches it), so older stops cost no read.
+      (if ($l | index("ready") | not) and (.updatedAt | type == "string") and ((try (.updatedAt | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch 0) > now - 21600)
+       then "\($n) shin" else empty end)
+    elif $l | index("ready") then "\($n) ready"
     elif $objs | index("factory \($r)#\($n)") then "\($n) run"
     else empty end)' "$tmp/worktrees.raw" > "$tmp/worktrees.rows" 2> "$tmp/jq.err"; then
   IFS= read -r wt_line < "$tmp/worktrees.rows" || :
@@ -342,7 +353,7 @@ def run_state:
 
 # Candidates: ready issues, and the other open issues sf-state fetched a timeline for
 # (not ready, not parked, with a factory Run), which can only owe a stop.
-| [ $issues[0][] | select(ready or ($tl[.number | tostring] != null)) | . as $i
+| [ $issues[0][] | select(ready or (($tl[.number | tostring] != null) and (has_label("needs-shin") | not))) | . as $i
     | ($i | ready) as $is_ready
     | ($tl[$i.number | tostring] // []) as $events
     # A reopen counts like a re-ready: an abandoned Run of a reopened issue is history.
@@ -508,11 +519,56 @@ def run_state:
       | select(any(.tasks[]; .title == "ship" and .status == "ready")
           and all(.tasks[]; .status == "completed" or (.title == "ship" and .status == "ready")))
       | $o | capture("#(?<n>[0-9]+)$").n | tonumber]) as $owner_wait
-  | ($run_actions + $stops + $holds + $starts + $cleanups | sort_by(.issue)) as $actions
+  # A stopped issue whose last stop names an environment or transient cause (#184): after a 30-minute
+  # hold, label it ready again, at most 3 times (the count rides in the resume markers, as a resume sets
+  # a new ready label, which opens a new window); then one comment, and it stays stopped. The cause is read from a
+  # trusted stop marker, never from the reason text, so a stop for a decision (findings, FAIL, a
+  # conflict, a gate refusal) names none and is never resumed.
+  | ([$issues[0][] | select(has_label("needs-shin") and (has_label("ready") | not) and (has_label("icebox") | not) and ($tl[.number | tostring] != null))
+      | . as $i | $tl[$i.number | tostring] as $events
+      # The window opens at the last ready label or reopen, found by position in the timeline, not by time:
+      # act_resume labels ready and then posts its resume marker, and GitHub times have one-second
+      # resolution, so both can share a second and a time comparison would drop the marker and leak the cap.
+      # The timeline is chronological, so a later position is later; a human ready relabel lands
+      # after the markers and so still resets the count.
+      | ([$events | to_entries[] | select(.value.event == "reopened" or (.value.event == "labeled" and .value.label.name == "ready")) | .key] | max // -1) as $since
+      | [$events | to_entries[] | select(.key > $since and .value.event == "commented" and (.value | trusted)) | .value.created_at as $at | .value | markers[] | . + {at: $at}] as $marks
+      | ([$marks[] | select(.kind == "stop")] | last) as $stop
+      | select($stop != null and ($stop.cause == "environment" or $stop.cause == "transient"))
+      | ([$marks[] | select(.kind == "resume") | .n | select(type == "number" and . >= 0 and . == floor)] | max // 0) as $done
+      | select(any($marks[]; .kind == "resume-exhausted" and .at > $stop.at) | not)
+      | if $done >= 3 then {action: "exhausted", issue: $i.number, resumes: $done, cause: $stop.cause}
+        elif ($stop.at | epoch) + 1800 <= now then {action: "resume", issue: $i.number, attempt: ($done + 1), cause: $stop.cause}
+        else empty end]) as $resumes
+  | ($run_actions + $stops + $holds + $starts + $cleanups + $resumes | sort_by(.issue)) as $actions
+  # The idle line (#214): slots are free, no start fills them, and ready issues are held on open
+  # `Depends on` issues. A chain counts at its root, the open issue nothing else holds back, since
+  # that is the one someone can act on; a cycle counts at the issue that closes it.
+  | ([$issues[0][] | {key: (.number | tostring), value: [deps[] | select(. as $d | $open | index($d))]}] | from_entries) as $graph
+  | def roots($n; $seen):
+      ([($graph[$n | tostring] // [])[] | select(. as $d | ($seen | index($d)) == null)]) as $next
+      | if ($next | length) == 0 then [$n] else [$next[] | roots(.; $seen + [$n])] | add end;
+    def why($n):
+      ($issues[0][] | select(.number == $n)) as $i
+      | (["needs-shin", "hands-on", "live-check"] | map(select(. as $l | $i | has_label($l))) | first) as $human
+      | ([$runs[] | select(.state == "live" and (.objective | lc) == "factory \($repo_lc)#\($n)")] | first) as $run
+      | if $human != null then "waits on a human (\($human))"
+        elif $run != null then
+          ([$run.tasks[] | select(.status == "ready" or .status == "dispatched")] | first | .title // "" | split(" ")[0]) as $station
+          | if $station == "" then "is running" else "is in \($station)" end
+        elif ($i | ready) then "waits for a slot"
+        else "is not ready" end;
+    ([$idle[] | select(.attempts < 3 and (.deps | length) > 0)]) as $held_c
+  | ([$held_c[] | . as $h | ([.deps[] | roots(.; [$h.n])] | add | unique)[]] | group_by(.) | map({n: .[0], holds: length})
+      | sort_by(-.holds, .n)) as $blockers
+  | (if ($capacity - ($starts | length)) > 0 and ($starts | length) == 0 and ($held_c | length) > 0
+     then "idle \($capacity - ($starts | length)) of \($concurrency) slots: \($held_c | length) ready issue\(if ($held_c | length) == 1 then "" else "s" end) held. "
+       + ([$blockers[0:3][] | "#\(.n) holds \(.holds) and \(why(.n))."] | join(" "))
+     else "" end) as $idle_line
   | $actions,
     {free: ($capacity - ($starts | length)), starts: ($starts | length),
       live: ($repo_live - ($owner_wait | length)), checks: $checks,
-      acts: ([$actions[] | select(.action != "hold" and (.action != "ship" or (.issue as $i | $owner_wait | index($i) | not)))] | length)}
+      acts: ([$actions[] | select(.action != "hold" and (.action != "ship" or (.issue as $i | $owner_wait | index($i) | not)))] | length), idle: $idle_line}
 ' > "$tmp/actions" 2> "$tmp/jq.err" \
   || die "actions not computed: $(sed 's/^jq: error[^:]*: //' "$tmp/jq.err")"
 { IFS= read -r actions_line || :; IFS= read -r summary_line || :; } < "$tmp/actions"

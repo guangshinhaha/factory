@@ -245,6 +245,7 @@ test_worker_stopped_without_reporting_is_nudged_once_then_stopped() {
   assert_eq 1 "$act_status" "sf-act exit status with sf-stop failing"
   assert_eq failed "$(status_of intake)" "intake"
   assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" "worker stopped without reporting, again after a nudge"
+  assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" "--cause transient"
   rm "$TEST_TMP/sf-stop.exit"
   : > "$FAKE_LOG"
   acts
@@ -284,6 +285,7 @@ test_a_station_agent_that_failed_without_reporting_is_retried_once_then_stopped(
   assert_contains "$stop" "review agent ended with outcome=failure and no report, again after a retry"
   assert_contains "$stop" "Codex could not finish this response again."
   assert_contains "$stop" "ready"
+  assert_contains "$stop" "--cause transient"
 }
 
 test_a_station_agent_that_failed_at_a_usage_limit_is_held_not_retried() {
@@ -304,6 +306,205 @@ test_hold_results_hold_with_a_reset_and_stop_naming_a_dependency() {
   acts
   assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" 'Add a `Depends on #3` line'
   assert_eq 0 "$(count_calls 'sf-hold')" "sf-hold calls"
+}
+
+# issue_is <n> <state> <issues|pull>: what `gh issue view <n>` says about it (a PR number resolves too).
+issue_is() {
+  echo "$1 $2 https://github.com/acme/app/$3/$1" | fixture gh issue view "$1" -R "$REPO" --json number,state,url -q '"\(.number) \(.state) \(.url)"'
+}
+# depends_world <body>: issue 3 is open, and issue 7's body is <body> (#170).
+depends_world() {
+  issue_is 3 OPEN issues
+  printf '%s\n' "$1" | fixture gh issue view 7 -R "$REPO" --json body -q .body
+  : | fixture gh issue edit 7 -R "$REPO" --body-file -
+  : | fixture gh issue edit 7 -R "$REPO" --remove-label ready
+  : | fixture gh issue edit 7 -R "$REPO" --add-label ready
+}
+intake_needs_3() {
+  finish intake 'factory-result: {"station":"intake","status":"hold","reason":"needs the parser","depends_on":[3]}' failed
+}
+
+test_intake_hold_for_an_existing_issue_adds_the_depends_on_line_and_keeps_ready() {
+  world
+  acts
+  depends_world 'Done when: it greets'
+  intake_needs_3
+  acts
+  assert_eq 0 "$(count_calls 'sf-stop')" "sf-stop calls"
+  assert_called "gh issue edit 7 -R acme/app --body-file -"
+  assert_called "gh issue edit 7 -R acme/app --remove-label ready"
+  assert_called "gh issue edit 7 -R acme/app --add-label ready"
+  # The body is the old body, a blank line, then the line: nothing else changes.
+  assert_eq "Done when: it greets|Depends on #3" "$(grep -x -A2 'Done when: it greets' "$FAKE_LOG.stdin" | grep -v '^--$' | tr '\n' '|' | sed 's/||/|/;s/|$//')" "edited body"
+  assert_contains "$(posted_of depends)" 'added the line `Depends on #3`'
+  assert_contains "$(posted_of depends)" "deps\":[3]"
+}
+
+test_intake_hold_adds_every_named_issue_on_one_line() {
+  world
+  acts
+  issue_is 4 OPEN issues
+  depends_world 'Done when: it greets'
+  finish intake 'factory-result: {"station":"intake","status":"hold","reason":"needs two","depends_on":[4,3]}' failed
+  acts
+  assert_eq 0 "$(count_calls 'sf-stop')" "sf-stop calls"
+  assert_contains "$(posted_of depends)" '`Depends on #3, #4`'
+}
+
+test_depends_on_line_already_applied_only_puts_ready_back() {
+  world
+  acts
+  depends_world 'Done when: it greets
+
+Depends on #3'
+  timeline "[$READY_EVENT,$(marker_comment '{"kind":"depends","deps":[3]}' 2026-11-01T00:05:00Z)]"
+  intake_needs_3
+  acts
+  assert_eq 0 "$(count_calls 'sf-stop')" "sf-stop calls"
+  assert_eq 0 "$(count_calls 'gh issue edit 7 -R acme/app --body-file -')" "body edits"
+  assert_eq 0 "$(posted_of depends | wc -l | tr -d ' ')" "depends comments"
+  assert_called "gh issue edit 7 -R acme/app --add-label ready"
+}
+
+test_a_depends_on_line_a_person_wrote_is_not_ours_so_the_hold_stops() {
+  world
+  acts
+  depends_world 'Done when: it greets
+
+Depends on #3'
+  intake_needs_3
+  acts
+  assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" 'Add a `Depends on #3` line'
+  assert_eq 0 "$(count_calls 'gh issue edit 7')" "issue edits"
+}
+
+test_hold_naming_an_issue_that_does_not_exist_or_itself_still_stops() {
+  world
+  acts
+  depends_world 'Done when: it greets'
+  finish intake 'factory-result: {"station":"intake","status":"hold","reason":"needs 99","depends_on":[99]}' failed
+  acts
+  assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" 'Add a `Depends on #99` line'
+  assert_eq 0 "$(count_calls 'gh issue edit 7')" "issue edits"
+}
+
+test_hold_naming_the_issue_itself_still_stops() {
+  world
+  acts
+  issue_is 7 OPEN issues
+  depends_world 'Done when: it greets'
+  finish intake 'factory-result: {"station":"intake","status":"hold","reason":"self","depends_on":[7]}' failed
+  acts
+  assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" 'Add a `Depends on #7` line'
+  assert_eq 0 "$(count_calls 'gh issue edit 7')" "issue edits"
+}
+
+test_hold_with_a_depends_on_that_is_not_a_plain_issue_number_still_stops() {
+  world
+  acts
+  depends_world 'Done when: it greets'
+  finish intake 'factory-result: {"station":"intake","status":"hold","reason":"odd","depends_on":["3; rm"]}' failed
+  acts
+  assert_eq 1 "$(count_calls 'sf-stop')" "sf-stop calls"
+  assert_eq 0 "$(count_calls 'gh issue edit 7')" "issue edits"
+}
+
+test_an_issue_a_person_stopped_is_never_edited() {
+  world
+  acts
+  depends_world 'Done when: it greets'
+  echo needs-shin | fixture gh issue view 7 -R "$REPO" --json labels -q '[.labels[].name] | join(",")'
+  intake_needs_3
+  acts
+  assert_eq 1 "$(count_calls 'sf-stop')" "sf-stop calls"
+  assert_eq 0 "$(count_calls 'gh issue edit 7')" "issue edits"
+}
+
+test_a_failed_body_edit_leaves_the_issue_ready_for_the_next_fire() {
+  world
+  acts
+  depends_world 'Done when: it greets'
+  fixture gh issue edit 7 -R "$REPO" --body-file - < /dev/null
+  fixture_exit 1 'gh: HTTP 502'
+  intake_needs_3
+  act
+  assert_eq 1 "$act_status" "fire status (the next fire retries)"
+  assert_eq 0 "$(count_calls 'sf-stop')" "sf-stop calls"
+  assert_eq 0 "$(count_calls 'gh issue edit 7 -R acme/app --remove-label ready')" "ready removals"
+  assert_eq 0 "$(posted_of depends | wc -l | tr -d ' ')" "depends comments (the line is not in the body)"
+}
+
+test_a_closed_issue_or_a_pull_request_is_never_a_dependency() {
+  world
+  acts
+  depends_world 'Done when: it greets'
+  issue_is 3 CLOSED issues
+  intake_needs_3
+  acts
+  assert_eq 1 "$(count_calls 'sf-stop')" "sf-stop calls for a closed issue"
+  assert_eq 0 "$(count_calls 'gh issue edit 7')" "issue edits"
+  issue_is 3 OPEN pull
+  : > "$FAKE_LOG"
+  acts
+  assert_eq 0 "$(count_calls 'gh issue edit 7')" "issue edits for an open pull request"
+  issue_is 3 MERGED pull
+  acts
+  assert_eq 0 "$(count_calls 'gh issue edit 7')" "issue edits for a merged pull request"
+}
+
+test_a_body_the_owner_edited_while_the_factory_worked_is_never_overwritten() {
+  world
+  acts
+  depends_world 'Done when: it greets'
+  echo 'Done when: it greets' | fixture_seq 1 gh issue view 7 -R "$REPO" --json body -q .body
+  printf 'Done when: it greets\nDecided: use tabs\n' | fixture_seq 2 gh issue view 7 -R "$REPO" --json body -q .body
+  intake_needs_3
+  act
+  assert_eq 1 "$act_status" "fire status (the next fire retries)"
+  assert_eq 0 "$(count_calls 'sf-stop')" "sf-stop calls"
+  assert_eq 0 "$(count_calls 'gh issue edit 7')" "issue edits"
+  assert_eq 0 "$(posted_of depends | wc -l | tr -d ' ')" "depends comments"
+}
+
+test_the_comment_follows_the_body_edit_and_names_the_real_opt_out() {
+  world
+  acts
+  depends_world 'Done when: it greets'
+  intake_needs_3
+  acts
+  e=$(grep -n -F 'gh issue edit 7 -R acme/app --body-file -' "$FAKE_LOG" | head -n 1 | cut -d: -f1)
+  c=$(grep -n -F 'gh issue comment' "$FAKE_LOG" | tail -n 1 | cut -d: -f1)
+  [ "$e" -lt "$c" ] || fail "the depends comment (call $c) came before the body edit (call $e)"
+  assert_contains "$(posted_of depends)" 'needs-shin'
+  assert_contains "$(posted_of depends)" 'will not add it again'
+}
+
+test_a_deleted_depends_on_line_is_not_added_again() {
+  world
+  acts
+  depends_world 'Done when: it greets'
+  # The factory's marker is older than the issue's last ready label: it already applied once.
+  timeline "[$(marker_comment '{"kind":"depends","deps":[3]}' 2026-10-31T00:05:00Z),$READY_EVENT]"
+  intake_needs_3
+  acts
+  assert_eq 1 "$(count_calls 'sf-stop')" "sf-stop calls"
+  assert_eq 0 "$(count_calls 'gh issue edit 7')" "issue edits"
+  assert_eq 0 "$(posted_of depends | wc -l | tr -d ' ')" "depends comments"
+  assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" 'will not add'
+}
+
+test_a_failed_ready_label_after_the_line_went_in_says_so_in_the_stop() {
+  world
+  acts
+  depends_world 'Done when: it greets'
+  fixture gh issue edit 7 -R "$REPO" --add-label ready < /dev/null
+  fixture_exit 1 'gh: HTTP 502'
+  intake_needs_3
+  acts
+  stop=$(grep '^sf-stop' "$FAKE_LOG")
+  assert_contains "$stop" 'already in the issue body'
+  assert_contains "$stop" 'Label the issue ready'
+  case $stop in *'Add a `Depends'*) fail "the stop still asks for a line that is in the body: $stop" ;; esac
 }
 
 test_hold_result_with_provider_and_reset_calls_sf_hold() {
@@ -337,6 +538,41 @@ test_intake_stop_result_stops_with_its_reason() {
   finish intake 'factory-result: {"station":"intake","status":"stop","reason":"no Done when"}' failed
   acts
   assert_called "sf-stop --repo acme/app 7 intake: no Done when"
+}
+
+# ---- an environment or transient stop is resumed (#184) ----------------------------------------------
+
+# stopped_world <comment markers...>: issue 7 stopped (needs-shin) a day ago, touched just now.
+stopped_world() {
+  world
+  issues "[{\"number\":7,\"labels\":[{\"name\":\"needs-shin\"}],\"body\":\"\",\"updatedAt\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}]"
+  sw_tl=$READY_EVENT
+  for sw_m in "$@"; do sw_tl="$sw_tl,$(marker_comment "$sw_m" 2026-11-02T00:00:00Z)"; done
+  timeline "[$sw_tl]"
+  fixture gh issue edit 7 -R "$REPO" --add-label ready --remove-label needs-shin < /dev/null
+}
+
+test_a_transient_stop_is_labelled_ready_again_with_a_counted_marker() {
+  stopped_world '{"kind":"stop","cause":"transient"}'
+  acts
+  assert_called "gh issue edit 7 -R $REPO --add-label ready --remove-label needs-shin"
+  assert_contains "$(posted_of resume)" "resuming after a transient stop (attempt 1 of 3)"
+  assert_contains "$(fake_stdin)" '<!-- factory:{"kind":"resume","n":1} -->'
+}
+
+test_a_stop_for_a_decision_is_left_for_triage() {
+  stopped_world '{"kind":"stop"}'
+  acts
+  assert_eq 0 "$(count_calls 'gh issue edit')" "label edits"
+  assert_eq '' "$(posted_of resume)" "resume comments"
+}
+
+test_a_cause_that_keeps_stopping_the_issue_gets_one_comment_and_no_label_change() {
+  stopped_world '{"kind":"resume","n":3}' '{"kind":"stop","cause":"environment"}'
+  acts
+  assert_eq 0 "$(count_calls 'gh issue edit')" "label edits"
+  assert_contains "$(posted_of resume-exhausted)" "will not resume it again"
+  assert_eq 1 "$(grep -c 'resume-exhausted' "$GH_SIM/comments.jsonl")" "exhausted comments"
 }
 
 # to_ship: review and verify pass; PR 12 is open on app-7 and the ship task is ready.
@@ -402,7 +638,7 @@ test_ship_stop_fails_the_ship_task_and_a_rebase_queues_a_new_review() {
 
 test_sf_state_failing_does_nothing() {
   world
-  fixture gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body < /dev/null
+  fixture gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body,updatedAt < /dev/null
   fixture_exit 1 "HTTP 502"
   act
   assert_eq 1 "$act_status" "sf-act exit status"
@@ -991,7 +1227,7 @@ test_a_round_two_body_only_finding_does_not_stop_the_run() {
 
 test_a_failed_run_leaves_its_reason_where_a_person_looks() {
   world
-  fixture gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body < /dev/null
+  fixture gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body,updatedAt < /dev/null
   fixture_exit 1 "HTTP 502"
   act
   assert_eq 1 "$act_status" "sf-act exit status"
@@ -1200,4 +1436,148 @@ test_a_supervised_park_without_a_hold_still_completes_ship() {
   finish verify "$VERIFIED"
   acts
   assert_eq completed "$(status_of ship)" "ship"
+}
+
+# ---- a RETRY that never clears is said once (#196) --------------------------------------------------
+
+stall_comments() { jq -s '[.[] | select(.body | contains("factory:{\"kind\":\"retry-stall\""))] | length' "$GH_SIM/comments.jsonl"; }
+
+test_the_same_ship_retry_on_six_fires_posts_exactly_one_comment_and_never_stops_the_issue() {
+  world
+  to_ship
+  printf 'sf-ship: no committer identity\nRETRY: git committer identity not set\n' > "$TEST_TMP/sf-ship.out"
+  echo 2 > "$TEST_TMP/sf-ship.exit"
+  finish verify "$VERIFIED"
+  i=0
+  while [ "$i" -lt 5 ]; do
+    acts
+    i=$((i + 1))
+  done
+  assert_eq 0 "$(stall_comments)" "comments after 5 identical RETRYs"
+  acts
+  assert_eq 1 "$(stall_comments)" "comments after 6 identical RETRYs"
+  assert_contains "$(cat "$GH_SIM/comments.jsonl")" "git committer identity not set"
+  # More fires say nothing more, and the ship task stays ready: the issue is never stopped.
+  acts
+  acts
+  assert_eq 1 "$(stall_comments)" "comments after 8 identical RETRYs"
+  # One sf-ship per fire: six identical RETRYs is six fires, not fewer. (Anchored: the label's
+  # description also contains "sf-ship", so a bare count_calls sf-ship counts the label call too.)
+  assert_eq 8 "$(count_calls 'sf-ship --repo')" "sf-ship calls over 8 fires"
+  assert_eq ready "$(status_of ship)" "ship"
+  assert_eq 0 "$(count_calls sf-stop)" "sf-stop calls"
+}
+
+test_a_ship_retry_whose_text_changes_between_fires_posts_nothing() {
+  world
+  to_ship
+  echo 2 > "$TEST_TMP/sf-ship.exit"
+  finish verify "$VERIFIED"
+  i=0
+  while [ "$i" -lt 12 ]; do
+    printf 'RETRY: checks pending (%s of 12)\n' "$i" > "$TEST_TMP/sf-ship.out"
+    acts
+    i=$((i + 1))
+  done
+  assert_eq 0 "$(stall_comments)" "comments"
+  assert_eq ready "$(status_of ship)" "ship"
+}
+
+test_a_ship_retry_broken_by_a_different_answer_starts_the_count_again() {
+  world
+  to_ship
+  echo 2 > "$TEST_TMP/sf-ship.exit"
+  printf 'RETRY: checks pending\n' > "$TEST_TMP/sf-ship.out"
+  finish verify "$VERIFIED"
+  i=0
+  while [ "$i" -lt 5 ]; do
+    acts
+    i=$((i + 1))
+  done
+  printf 'RETRY: a different reason\n' > "$TEST_TMP/sf-ship.out"
+  acts
+  printf 'RETRY: checks pending\n' > "$TEST_TMP/sf-ship.out"
+  i=0
+  while [ "$i" -lt 5 ]; do
+    acts
+    i=$((i + 1))
+  done
+  assert_eq 0 "$(stall_comments)" "comments"
+}
+
+test_a_hand_made_retry_label_with_a_leading_zero_does_not_abort_the_fire() {
+  world
+  to_ship
+  printf 'RETRY: checks pending\n' > "$TEST_TMP/sf-ship.out"
+  echo 2 > "$TEST_TMP/sf-ship.exit"
+  finish verify "$VERIFIED"
+  echo "retry-ship:08:$(printf "%s" "RETRY: checks pending" | cksum | cut -d" " -f1)" > "$GH_SIM/labels"
+  acts
+  acts
+  assert_eq ready "$(status_of ship)" "ship"
+}
+
+test_a_backtick_in_the_retry_reason_stays_out_of_the_stall_comment_code_span() {
+  world
+  to_ship
+  printf 'RETRY: fetch failed: `git` said no\n' > "$TEST_TMP/sf-ship.out"
+  echo 2 > "$TEST_TMP/sf-ship.exit"
+  finish verify "$VERIFIED"
+  i=0
+  while [ "$i" -lt 6 ]; do
+    acts
+    i=$((i + 1))
+  done
+  body=$(jq -rs '[.[] | select(.body | contains("retry-stall"))][0].body' "$GH_SIM/comments.jsonl" | head -n 1)
+  assert_eq 2 "$(printf '%s' "$body" | tr -cd '`' | wc -c | tr -d ' ')" "backticks in the first comment line"
+}
+
+# #160: the debrief's docs PR is shipped by sf-ship --debrief; a wait keeps lessons ready for the next fire.
+to_lessons() {
+  world
+  to_ship
+  echo "MERGED abc123" > "$TEST_TMP/sf-ship.out"
+  finish verify "$VERIFIED"
+  acts
+  issues '[]'
+  prs '[]'
+  echo "PASS" | fixture gantry-gate-evidence
+  # The debrief PR is already open (an earlier fire opened it).
+  open_pr debrief-app-7 13
+  finish debrief 'notes
+factory-result: {"station":"debrief","status":"debriefed","lessons":[]}'
+}
+
+test_the_debrief_pr_is_shipped_and_lessons_complete_when_it_merges() {
+  to_lessons
+  echo "MERGED def456" > "$TEST_TMP/sf-ship.out"
+  acts
+  assert_called "sf-ship --repo acme/app --debrief 7 13"
+  assert_eq completed "$(status_of lessons)" "lessons"
+  assert_eq 0 "$(count_calls 'gh pr create -R acme/app --head debrief-app-7')" "debrief PRs opened"
+}
+
+test_a_debrief_pr_still_waiting_keeps_lessons_for_the_next_fire() {
+  to_lessons
+  echo "RETRY: PR #13 still pending after 600s: test" > "$TEST_TMP/sf-ship.out"
+  echo 2 > "$TEST_TMP/sf-ship.exit"
+  acts
+  assert_called "sf-ship --repo acme/app --debrief 7 13"
+  assert_eq ready "$(status_of lessons)" "lessons"
+  # The next fire: it merged.
+  echo "MERGED def456" > "$TEST_TMP/sf-ship.out"
+  echo 0 > "$TEST_TMP/sf-ship.exit"
+  acts
+  assert_eq 2 "$(count_calls 'sf-ship --repo acme/app --debrief 7 13')" "debrief ship calls"
+  assert_eq completed "$(status_of lessons)" "lessons"
+}
+
+test_a_debrief_pr_sf_ship_stopped_is_left_for_the_owner_and_lessons_complete() {
+  to_lessons
+  echo "STOPPED: required checks failed on PR #13: test" > "$TEST_TMP/sf-ship.out"
+  echo 1 > "$TEST_TMP/sf-ship.exit"
+  acts
+  assert_called "sf-ship --repo acme/app --debrief 7 13"
+  assert_eq completed "$(status_of lessons)" "lessons"
+  assert_contains "$(cat "$TEST_TMP/err")" "debrief PR #13 left for the owner"
 }
