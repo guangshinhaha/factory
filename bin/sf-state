@@ -25,6 +25,7 @@
 #                                                        minutes have passed and K <= 3: label it ready again
 #   {"action":"exhausted","issue":N,"resumes":3,"cause":C}  that cause stopped it after 3 resumes: one comment
 #   {"action":"hold","issue":N,"reason":S}               a `Depends on #M` issue is still open
+#                                                        (met, though open, when #M is `live-check` and its PR merged: #221)
 #   {"action":"abandon","issue":N,"run":R,"reason":S}    issue N closed before its live Run merged (no debrief)
 #   {"action":"cleanup","issue":N,"worktree":W}          closed issue N has no live Run, and W, a worktree the factory
 #                                                        made for it (not main, linked to N, branch `<repo>-N` or
@@ -157,6 +158,18 @@ jq -sc '
     *) die "open PRs not listed: gh pr list printed no single array of PRs with number, headRefName and isCrossRepository" ;;
   esac
 }
+
+# Merged PRs, only when an open issue carries `live-check` (#221): a `Depends on` such an issue is met
+# once its PR has merged, since the owner's live check is a step on the finished feature and building
+# the next issue needs the code. Fork PRs are dropped, as above. Failed read: nothing runs.
+echo '[]' > "$tmp/merged.json"
+if jq -e 'any(.[]; any(.labels[]?; .name == "live-check"))' "$tmp/issues.json" > /dev/null 2>&1; then
+  gh pr list -R "$repo" --state merged --limit 300 --json number,headRefName,isCrossRepository > "$tmp/merged.raw" \
+    || die "merged PRs not listed (gh pr list failed)"
+  jq -sc 'if (try (length == 1 and (.[0] | type == "array" and all(.[]; (.headRefName | type == "string") and (.isCrossRepository | type == "boolean")))) catch false) | not then error("sf-state:shape")
+    else .[0] | [.[] | select(.isCrossRepository == false)] end' "$tmp/merged.raw" > "$tmp/merged.json" 2> /dev/null \
+    || die "merged PRs not listed: gh pr list printed no single array of PRs with headRefName and isCrossRepository"
+fi
 
 # The first 300 bytes of a file, for error messages (dd: `head -c` is not POSIX).
 snippet() { dd bs=300 count=1 < "$1" 2> /dev/null; }
@@ -291,6 +304,7 @@ jq -n -c \
   --argjson release_closed "$release_closed" \
   --slurpfile issues "$tmp/issues.json" \
   --slurpfile prs "$tmp/prs.json" \
+  --slurpfile merged "$tmp/merged.json" \
   --slurpfile timelines "$tmp/timelines.jsonl" \
   --slurpfile runs "$tmp/runs.jsonl" \
   --slurpfile worktrees "$tmp/worktrees.json" '
@@ -347,7 +361,14 @@ def run_state:
 | ($repo | split("/") | .[1]) as $name
 | ($runs | map(. + {created: created_epoch} | . + {state: run_state})) as $runs
 | ($issues[0] | map(.number)) as $open
-| ($timelines | map({key: (.n | tostring), value: .events}) | from_entries) as $tl
+# Issues whose branch (`<repo>-N` or `<repo>-N-*`) has a merged PR. A live-check issue in this set is met.
+| ($merged[0] | [.[] | .headRefName | split("/") | last | select(startswith("\($name)-")) | ltrimstr("\($name)-")
+    | select(test("^[0-9]+(-.*)?$")) | capture("^(?<n>[0-9]+)").n | tonumber] | unique) as $merged_issues
+| ([$issues[0][] | select(has_label("live-check") and (has_label("needs-shin") or has_label("hands-on") | not)
+    and (.number as $n | $merged_issues | index($n))) | .number]) as $live_met
+# The open issues $i waits on: a `live-check` issue whose PR merged is met (#221).
+| def open_deps: [deps[] | select(. as $d | ($open | index($d)) and (($live_met | index($d)) | not))];
+  ($timelines | map({key: (.n | tostring), value: .events}) | from_entries) as $tl
 | ([$runs[] | select(.state == "live")] | length) as $host_live
 | ([$runs[] | select(.state == "live" and (.objective | lc | startswith("factory \($repo_lc)#")))] | length) as $repo_live
 
@@ -373,7 +394,7 @@ def run_state:
         # Holds count on ready issues only.
         hold: (if $is_ready then $hold else null end),
         held: ($is_ready and $hold != null and ($hold | reset_epoch) > now),
-        deps: [$i | deps[] | select(. as $d | $open | index($d))],
+        deps: [$i | open_deps[]],
         since: $since,
         # The newest live Run for the issue, else its newest Run. A live Run always wins, even
         # an older one, so a live Run is never doubled. On a ready issue, a non-live Run from
@@ -544,7 +565,7 @@ def run_state:
   # The idle line (#214): slots are free, no start fills them, and ready issues are held on open
   # `Depends on` issues. A chain counts at its root, the open issue nothing else holds back, since
   # that is the one someone can act on; a cycle counts at the issue that closes it.
-  | ([$issues[0][] | {key: (.number | tostring), value: [deps[] | select(. as $d | $open | index($d))]}] | from_entries) as $graph
+  | ([$issues[0][] | {key: (.number | tostring), value: open_deps}] | from_entries) as $graph
   | def roots($n; $seen):
       ([($graph[$n | tostring] // [])[] | select(. as $d | ($seen | index($d)) == null)]) as $next
       | if ($next | length) == 0 then [$n] else [$next[] | roots(.; $seen + [$n])] | add end;
