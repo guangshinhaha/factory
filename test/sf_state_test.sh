@@ -1126,11 +1126,53 @@ test_a_consult_marker_changes_no_action() {
 test_summary_reports_free_slots_and_starts() {
   world
   FACTORY_STATE_SUMMARY=$TEST_TMP/summary.json state > /dev/null || fail "sf-state failed"
-  assert_eq '{"free":2,"starts":0,"live":0,"checks":0,"acts":0}' "$(tr -d '\r' < "$TEST_TMP/summary.json")" "empty queue"
+  assert_eq '{"free":2,"starts":0,"live":0,"checks":0,"acts":0,"idle":""}' "$(tr -d '\r' < "$TEST_TMP/summary.json")" "empty queue"
   issues "[$(ready_issue_json 7)]"
   readied 7
   FACTORY_STATE_SUMMARY=$TEST_TMP/summary.json state > /dev/null || fail "sf-state failed"
-  assert_eq '{"free":1,"starts":1,"live":0,"checks":0,"acts":1}' "$(tr -d '\r' < "$TEST_TMP/summary.json")" "one start"
+  assert_eq '{"free":1,"starts":1,"live":0,"checks":0,"acts":1,"idle":""}' "$(tr -d '\r' < "$TEST_TMP/summary.json")" "one start"
+}
+
+# The idle line (#214): free slots, ready issues held, and who holds them, from the Depends on lines.
+idle_of() { FACTORY_STATE_SUMMARY=$TEST_TMP/summary.json state > /dev/null || fail "sf-state failed"; jq -r '.idle' "$TEST_TMP/summary.json" | tr -d '\r'; }
+
+test_idle_line_names_the_needs_shin_issue_every_ready_issue_waits_on() {
+  world
+  issues "[{\"number\":3,\"labels\":[{\"name\":\"needs-shin\"}],\"body\":\"\"},$(ready_issue_json 5 'Depends on #3'),$(ready_issue_json 6 'Depends on #3'),$(ready_issue_json 7 'Depends on #3')]"
+  readied 5
+  readied 6
+  readied 7
+  assert_eq "idle 2 of 2 slots: 3 ready issues held. #3 holds 3 and waits on a human (needs-shin)." "$(idle_of)" "idle line"
+}
+
+test_idle_line_names_the_station_a_blocker_is_in() {
+  world
+  issues "[$(ready_issue_json 3),$(ready_issue_json 5 'Depends on #3'),$(ready_issue_json 6 'Depends on #3')]"
+  readied 3
+  readied 5
+  readied 6
+  runs "[$(run_json run_a 3)]"
+  tasks run_a '[{"id":"t1","status":"dispatched","title":"plan"}]'
+  assert_eq "idle 1 of 2 slots: 2 ready issues held. #3 holds 2 and is in plan." "$(idle_of)" "idle line"
+}
+
+# A chain counts at its root, the issue someone can act on, and the biggest holder comes first.
+test_idle_line_follows_a_chain_to_its_root_and_lists_the_biggest_first() {
+  world
+  issues "[{\"number\":3,\"labels\":[{\"name\":\"hands-on\"}],\"body\":\"\"},{\"number\":4,\"labels\":[],\"body\":\"\"},$(ready_issue_json 5 'Depends on #6'),$(ready_issue_json 6 'Depends on #3'),$(ready_issue_json 8 'Depends on #4')]"
+  readied 5
+  readied 6
+  readied 8
+  assert_eq "idle 2 of 2 slots: 3 ready issues held. #3 holds 2 and waits on a human (hands-on). #4 holds 1 and is not ready." "$(idle_of)" "idle line"
+}
+
+test_idle_line_is_empty_when_nothing_is_held_or_a_slot_is_used() {
+  world
+  issues "[$(ready_issue_json 7)]"
+  readied 7
+  assert_eq "" "$(idle_of)" "a ready issue that starts"
+  world
+  assert_eq "" "$(idle_of)" "no issues"
 }
 
 # What sf-heartbeat reads (#161): live Runs, factory PRs with a check pending (a build branch or a
