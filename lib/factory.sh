@@ -147,6 +147,33 @@ act_log() {
   printf '%s\n' "${FACTORY_ACT_LOG:-/tmp/factory-act-$(id -u)-${1%%/*}-${1#*/}.log}"
 }
 
+# auto_ready_settings: CLAUDE.md text on stdin; print the lines that count as an attempt at the
+# auto-ready opt-in (#159), CR stripped: lines starting like `factory-auto-ready` in any case,
+# outside ``` or ~~~ fences and outside <!-- --> comments, single- or multi-line. sf-autoready
+# reads the setting from these lines, and sf-ship holds a PR that changes them, so what counts is
+# defined once.
+# shellcheck disable=SC2016 # awk program, not shell
+auto_ready_settings() {
+  tr -d '\r' | awk '
+    { line = $0; out = "" }
+    !c && line ~ /^[[:space:]]*(```|~~~)/ { f = !f; next }
+    f { next }
+    {
+      while (length(line) > 0) {
+        if (c) {
+          i = index(line, "-->")
+          if (!i) { line = ""; break }
+          line = substr(line, i + 3); c = 0
+        } else {
+          i = index(line, "<!--")
+          if (!i) { out = out line; line = "" }
+          else { out = out substr(line, 1, i - 1); line = substr(line, i + 4); c = 1 }
+        }
+      }
+      print out
+    }' | grep -Ei '^[[:space:]]*factory[-_ ]?auto[-_ ]?ready' || :
+}
+
 is_number() {
   case "${1:-}" in
     '' | *[!0-9]*) return 1 ;;

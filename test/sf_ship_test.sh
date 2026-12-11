@@ -1204,6 +1204,223 @@ test_every_hook_config_name_waits_for_the_owner() {
   assert_held ", and 7 more"
 }
 
+# ---- auto-ready merge park (#159) -----------------------------------------------------------------
+
+AUTO_LABELED='{"event":"labeled","label":{"name":"auto-readied"},"created_at":"2026-11-01T00:00:00Z"}'
+AUTO_UNLABELED='{"event":"unlabeled","label":{"name":"auto-readied"},"created_at":"2026-11-01T01:00:00Z"}'
+# intake_result <tier>: the foreman's result marker for an intake that went at <tier>.
+intake_result() {
+  body=$(printf 'Intake notes.\nfactory-result: {"station":"intake","status":"go","tier":"%s","work_type":"feature"}' "$1")
+  m=$(jq -cn --arg b "$body" '{kind: "result", dispatch: "d1", outcome: "succeeded", body: $b}')
+  jq -cn --arg b "$(printf 'factory: intake finished (succeeded).\n\n<!-- factory:%s -->' "$m")" \
+    '{event: "commented", author_association: "OWNER", body: $b, created_at: "2026-11-01T02:00:00Z"}'
+}
+pr_labels() { echo "{\"labels\":[$1]}" | fixture gh pr view 9 -R "$REPO" --json labels; }
+
+test_auto_readied_high_risk_pr_parks_with_the_pinned_merge_command() {
+  world auto
+  # The label was removed later: the labeled event still marks the issue as auto-readied.
+  timeline "[$READIED,$AUTO_LABELED,$AUTO_UNLABELED,$(intake_result high)]"
+  pr_labels ''
+  assert_held "auto-readied and is risk high"
+  assert_contains "$(fake_stdin)" "gh pr merge 9 -R $REPO --squash --match-head-commit $HEAD_SHA"
+}
+
+test_auto_readied_moderate_risk_label_parks() {
+  world auto
+  issue_labels ready,auto-readied,risk:moderate
+  pr_labels ''
+  assert_held "auto-readied and is risk moderate"
+}
+
+test_auto_readied_medium_intake_tier_parks_even_with_a_low_label() {
+  world auto
+  issue_labels ready,risk:low
+  timeline "[$READIED,$AUTO_LABELED,$(intake_result medium)]"
+  pr_labels ''
+  assert_held "auto-readied and is risk medium"
+}
+
+test_auto_readied_issue_once_labelled_high_parks_after_a_downgrade() {
+  world auto
+  issue_labels ready,risk:low
+  high='{"event":"labeled","label":{"name":"risk:high"},"created_at":"2026-11-01T00:00:00Z"}'
+  timeline "[$READIED,$high,$AUTO_LABELED,$(intake_result low)]"
+  pr_labels ''
+  assert_held "auto-readied and is risk high"
+}
+
+test_auto_readied_marker_alone_still_parks_and_a_missing_tier_parks() {
+  world auto
+  marker=$(jq -cn --arg b 'factory: readied #7 by itself.
+
+<!-- factory:{"kind":"auto-ready","issue":7,"drafted":false,"decided":false} -->' \
+    '{event: "commented", author_association: "OWNER", body: $b, created_at: "2026-11-01T00:00:00Z"}')
+  timeline "[$READIED,$marker]"
+  pr_labels ''
+  assert_held "auto-readied and has no risk tier"
+}
+
+test_auto_readied_low_risk_pr_with_no_risky_path_merges() {
+  world auto
+  issue_labels ready,auto-readied,risk:low
+  timeline "[$READIED,$AUTO_LABELED,$(intake_result low)]"
+  pr_labels '{"name":"risk:low"}'
+  on_main .github/gantry-risky-paths "$(printf '# risky\nbin/**\nskills/**')"
+  assert_merges
+}
+
+test_auto_readied_low_risk_pr_touching_a_risky_path_parks() {
+  world auto
+  issue_labels ready,auto-readied,risk:low
+  timeline "[$READIED,$AUTO_LABELED,$(intake_result low)]"
+  pr_labels ''
+  on_main .github/gantry-risky-paths "$(printf '# risky\nbin/**\nskills/**')"
+  pr_commit bin/tool x
+  assert_held "auto-readied and the PR changes risky paths: bin/tool"
+}
+
+test_auto_readied_pr_labelled_high_parks_even_when_the_issue_says_low() {
+  world auto
+  issue_labels ready,auto-readied,risk:low
+  timeline "[$READIED,$AUTO_LABELED,$(intake_result low)]"
+  pr_labels '{"name":"risk:High"}'
+  assert_held "auto-readied and is risk high"
+}
+
+test_an_owner_readied_high_risk_issue_still_merges_as_before() {
+  world auto
+  issue_labels ready,risk:high
+  timeline "[$READIED,$(intake_result high)]"
+  assert_merges
+  assert_eq 0 "$(count_calls "gh pr view 9 -R $REPO --json labels")" "PR label reads"
+}
+
+test_a_pr_adding_the_auto_ready_opt_in_line_waits_for_the_owner() {
+  world auto
+  commit CLAUDE.md "$(printf '# app\n\nshinstack-mode: auto\nfactory-merge-target: dev\nfactory-auto-ready: true\n')"
+  in_pr
+  assert_held "the PR changes the merge settings in CLAUDE.md"
+}
+
+test_a_pr_changing_a_misspelled_opt_in_line_also_waits() {
+  world auto
+  base_settings '# app\n\nshinstack-mode: auto\nfactory-merge-target: dev\nfactory-autoready: false\n'
+  commit CLAUDE.md "$(printf '# app\n\nshinstack-mode: auto\nfactory-merge-target: dev\nFactory-AutoReady: true\n')"
+  in_pr
+  assert_held "the PR changes the merge settings in CLAUDE.md"
+}
+
+# risky_world: an auto-readied low-risk issue, with gantry-style globs on the base.
+risky_world() {
+  world auto
+  issue_labels ready,auto-readied,risk:low
+  timeline "[$READIED,$AUTO_LABELED,$(intake_result low)]"
+  pr_labels ''
+  on_main .github/gantry-risky-paths "$(printf 'Dockerfile\n/deploy/**\nschema.prisma\nlefthook.yml\n')"
+}
+
+test_a_slashless_risky_glob_matches_at_any_depth() {
+  risky_world
+  pr_commit svc/Dockerfile x
+  assert_held "auto-readied and the PR changes risky paths: svc/Dockerfile"
+}
+
+test_a_risky_glob_with_a_leading_slash_matches_from_the_root() {
+  risky_world
+  pr_commit deploy/run.sh x
+  assert_held "auto-readied and the PR changes risky paths: deploy/run.sh"
+}
+
+test_a_slashless_file_name_glob_matches_in_a_subfolder() {
+  risky_world
+  pr_commit db/schema.prisma x
+  assert_held "auto-readied and the PR changes risky paths: db/schema.prisma"
+}
+
+test_a_nested_lefthook_config_waits_for_the_owner() {
+  risky_world
+  pr_commit pkg/lefthook.yml x
+  assert_held "pkg/lefthook.yml"
+}
+
+test_a_capitalised_risk_label_counts() {
+  world auto
+  issue_labels ready,auto-readied,Risk:Moderate
+  timeline "[$READIED,$AUTO_LABELED,$(intake_result low)]"
+  pr_labels ''
+  assert_held "auto-readied and is risk moderate"
+}
+
+# opt_in_change <base CLAUDE.md> <PR CLAUDE.md>: printf formats; the PR changes only this.
+opt_in_change() {
+  world auto
+  base_settings "$1"
+  commit CLAUDE.md "$(printf '%b' "$2")"
+  in_pr
+}
+
+test_a_pr_removing_the_fences_around_the_opt_in_line_waits_for_the_owner() {
+  # shellcheck disable=SC2016 # the backticks are a Markdown code fence
+  opt_in_change 'shinstack-mode: auto\nfactory-merge-target: dev\n```\nfactory-auto-ready: true\n```\n' \
+    'shinstack-mode: auto\nfactory-merge-target: dev\nfactory-auto-ready: true\n'
+  assert_held "the PR changes the merge settings in CLAUDE.md"
+}
+
+test_a_pr_closing_a_stray_fence_above_the_opt_in_line_waits_for_the_owner() {
+  # shellcheck disable=SC2016 # the backticks are a Markdown code fence
+  opt_in_change 'shinstack-mode: auto\nfactory-merge-target: dev\n```\nexample\nfactory-auto-ready: true\n' \
+    'shinstack-mode: auto\nfactory-merge-target: dev\n```\nexample\n```\nfactory-auto-ready: true\n'
+  assert_held "the PR changes the merge settings in CLAUDE.md"
+}
+
+test_a_pr_uncommenting_the_opt_in_line_waits_for_the_owner() {
+  opt_in_change 'shinstack-mode: auto\nfactory-merge-target: dev\n<!--\nfactory-auto-ready: true\n-->\n' \
+    'shinstack-mode: auto\nfactory-merge-target: dev\n\nfactory-auto-ready: true\n\n'
+  assert_held "the PR changes the merge settings in CLAUDE.md"
+}
+
+test_a_middle_double_star_risky_glob_spans_no_folder() {
+  world auto
+  issue_labels ready,auto-readied,risk:low
+  timeline "[$READIED,$AUTO_LABELED,$(intake_result low)]"
+  pr_labels ''
+  on_main .github/gantry-risky-paths "$(printf 'src/**/auth.ts\n**/auth/**/token.ts\n')"
+  pr_commit src/auth.ts x
+  assert_held "auto-readied and the PR changes risky paths: src/auth.ts"
+}
+
+test_a_root_auth_folder_matches_a_double_star_glob_on_both_sides() {
+  world auto
+  issue_labels ready,auto-readied,risk:low
+  timeline "[$READIED,$AUTO_LABELED,$(intake_result low)]"
+  pr_labels ''
+  on_main .github/gantry-risky-paths "$(printf '**/auth/**/token.ts\n')"
+  pr_commit auth/token.ts x
+  assert_held "auto-readied and the PR changes risky paths: auth/token.ts"
+}
+
+test_brackets_in_a_risky_glob_are_literal() {
+  world auto
+  issue_labels ready,auto-readied,risk:low
+  timeline "[$READIED,$AUTO_LABELED,$(intake_result low)]"
+  pr_labels ''
+  on_main .github/gantry-risky-paths "$(printf 'app/[id]/page.tsx\nsrc/app/[...slug]/**\n')"
+  pr_commit 'app/[id]/page.tsx' x
+  pr_commit 'src/app/[...slug]/route.ts' x
+  assert_held "auto-readied and the PR changes risky paths: app/?id?/page.tsx, src/app/?...slug?/route.ts"
+}
+
+test_a_bracket_glob_does_not_match_a_single_letter_folder() {
+  world auto
+  issue_labels ready,auto-readied,risk:low
+  timeline "[$READIED,$AUTO_LABELED,$(intake_result low)]"
+  pr_labels ''
+  on_main .github/gantry-risky-paths "$(printf 'app/[id]/page.tsx\n')"
+  pr_commit app/i/page.tsx x
+  assert_merges
+}
+
 # --debrief (#160): a debrief's docs PR has no review or verify; only docs/solutions/ qualifies.
 # docs_only_pr: app-7's only change is a note under docs/solutions/, at the head the PR reads.
 docs_only_pr() {
