@@ -1419,6 +1419,7 @@ test_a_bracket_glob_does_not_match_a_single_letter_folder() {
   on_main .github/gantry-risky-paths "$(printf 'app/[id]/page.tsx\n')"
   pr_commit app/i/page.tsx x
   assert_merges
+}
 
 # --debrief (#160): a debrief's docs PR has no review or verify; only docs/solutions/ qualifies.
 # docs_only_pr: app-7's only change is a note under docs/solutions/, at the head the PR reads.

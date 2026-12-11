@@ -325,12 +325,12 @@ auto_ready_hold() {
     | (any(.[]; .event == "labeled" and (.label.name | strings | ascii_downcase) == "auto-readied")
         or any($now[]; ascii_downcase == "auto-readied")
         or any($marks[]; .kind == "auto-ready")) as $auto
-    | [($now[] | ascii_downcase | select(startswith("risk:"))),
+    | ([($now[] | ascii_downcase | select(startswith("risk:"))),
        (.[] | select(.event == "labeled") | .label.name | strings | ascii_downcase | select(startswith("risk:")))
        | ltrimstr("risk:")]
       + [$marks[] | select(.kind == "result") | .body | strings | split("\n") | map(rtrimstr("\r"))
           | map(select(startswith("factory-result: "))) | last // empty | ltrimstr("factory-result: ")
-          | (try fromjson catch empty) | select(type == "object" and .station == "intake") | .tier | strings] as $tiers
+          | (try fromjson catch empty) | select(type == "object" and .station == "intake") | .tier | strings]) as $tiers
     | "\($auto) \($tiers | map(ascii_downcase | gsub("[^a-z]"; "") | if . == "" then "unknown" else . end) | unique | join(","))"' "$tmp/ar.raw" 2> /dev/null) \
     || retry "timeline of #$issue not read: gh api printed no JSON array"
   ar=${ar%"$cr"}
