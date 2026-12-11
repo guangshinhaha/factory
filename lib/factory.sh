@@ -64,7 +64,11 @@ run_bounded() {
       rb_sleep=$!
       [ -z "$rb_term" ] || kill "$rb_sleep"
       wait "$rb_sleep"
-      [ -z "$rb_term" ] || exit 0
+      if [ -n "$rb_term" ]; then
+        # TERM interrupted the wait before the killed sleep was reaped: reap it, so none outlives the watcher.
+        wait "$rb_sleep" > /dev/null 2>&1
+        exit 0
+      fi
       kill -0 "$rb_ppid" || exit 0
       rb_n=$((rb_n + 1))
     done
