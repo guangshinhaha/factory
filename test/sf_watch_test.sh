@@ -351,6 +351,25 @@ test_a_review_comment_naming_another_head_does_not_count() {
   never_stopped
 }
 
+# A review that found something is the DAG's to act on (a fix round); the watchdog never merges past it, even
+# with a PASS verdict at the head, because review and verify run in parallel.
+test_a_review_with_findings_at_the_head_is_not_shipped() {
+  world
+  stalled_green
+  ship_stops
+  printf '[{"author_association":"OWNER","body":"Covered: x\\nFindings:\\n1. a blocking bug\\nhead %s"}]\n' "$HEAD7" | fixture gh api "repos/$REPO/issues/7/comments" --paginate
+  watch > "$TEST_TMP/out" 2>&1 || fail "exit $?"
+  never_stopped
+}
+
+test_a_review_that_says_findings_none_with_trailing_text_still_ships() {
+  world
+  stalled_green
+  printf '[{"author_association":"OWNER","body":"Covered: x\\nFindings: none.\\nhead %s"}]\n' "$HEAD7" | fixture gh api "repos/$REPO/issues/7/comments" --paginate
+  watch > "$TEST_TMP/out" 2>&1 || fail "exit $?"
+  assert_called "sf-ship --repo $REPO 7 7"
+}
+
 test_a_dirty_worktree_is_not_shipped_so_the_issue_is_not_stopped() {
   world
   stalled_green

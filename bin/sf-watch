@@ -127,7 +127,8 @@ verdict_at_head() { (cd "$1" && gantry-verdict-check --pr "$2" --repo "$repo" --
 
 # ship_ready <worktree> <issue> <pr> <head> <branch> <bug>: every check sf-ship would stop the issue on is
 # met: its worktree is clean, on the PR's branch and at the PR's head, the evidence gate passes, and a
-# trusted comment names the head with a review's Covered: and Findings: lines (or `Codex review not run:`).
+# trusted comment names the head with a review's Covered: line and `Findings: none` (or `Codex review not run:`).
+# A review with findings is the DAG's to act on (a fix round), so the watchdog never merges past it.
 # Review and verify run in parallel in the DAG, so a verdict can be in before the review comment is.
 ship_ready() {
   [ "$(git -C "$1" symbolic-ref --short -q HEAD)" = "$5" ] || return 1
@@ -139,7 +140,7 @@ ship_ready() {
     if length > 0 and all(.[]; type == "array") then add else [] end
     | any(.[]; ((.author_association // "") as $a | ["OWNER", "MEMBER", "COLLABORATOR"] | index($a))
         and ((.body // "") | contains($head)
-          and ((test("(^|\n)Covered:") and test("(^|\n)Findings:")) or contains("Codex review not run: "))))' "$tmp/prc.json" > /dev/null 2>&1
+          and ((test("(^|\n)Covered:") and test("(^|\n)Findings:[ \t]*none\\b"; "i")) or contains("Codex review not run: "))))' "$tmp/prc.json" > /dev/null 2>&1
 }
 
 # watch_merge <issue> <pr> <head> <branch> <age> <bug>
