@@ -26,7 +26,10 @@
 #     these hold (checked here and again just before the merge, #130): CLAUDE.md on origin/<base>
 #     has exactly one `factory-merge-target:` line and it says `dev`; no changed path matches a
 #     gate in lib/merge-gates or in origin/<base>'s .github/factory-merge-gates; and the PR leaves
-#     the `shinstack-mode` and `factory-merge-target` lines of CLAUDE.md as they were.
+#     the `shinstack-mode`, `factory-merge-target` and `factory-auto-ready` lines of CLAUDE.md as
+#     they were. An issue
+#     that was ever auto-readied (#159, see auto_ready_hold) also parks unless it is plainly risk
+#     none or low and changes no path in origin/<base>'s .github/gantry-risky-paths.
 #  5. Marks the PR ready, then waits up to SF_SHIP_WAIT seconds (default 600), polling every
 #     SF_SHIP_POLL (default 30), while mergeability is UNKNOWN or checks are pending. The
 #     required checks gate; where none are required (or none has reported), every check does.
@@ -215,12 +218,16 @@ if [ "$merge_mode" = auto ] || { [ "$mode" = auto ] && [ "$merge_mode" != ask ];
   auto_merge=1
 fi
 
-# settings_at <rev>: the merge settings lines of CLAUDE.md at <rev>; none without the file.
+# settings_at <rev>: the merge settings lines of CLAUDE.md at <rev> (the auto-ready opt-in among
+# them, #159: only the owner opts a repo in); none without the file.
 settings_at() {
   listed=$(git ls-tree "$1" -- CLAUDE.md) || return 1
   [ -n "$listed" ] || return 0
   body=$(git show "$1:CLAUDE.md") || return 1
-  printf '%s\n' "$body" | tr -d '\r' | grep -E '^[[:space:]]*(shinstack-mode|factory-merge-target)' || :
+  printf '%s\n' "$body" | tr -d '\r' | grep -Ei '^[[:space:]]*(shinstack-mode|factory-merge-target|factory[-_ ]?auto[-_ ]?ready)' || :
+  # The opt-in lines as sf-autoready counts them: a PR that only moves a fence or comment marker
+  # changes which lines count, so it changes this too.
+  printf '%s\n' "$body" | auto_ready_settings | sed 's/^/counted: /'
 }
 
 # gate_hits <changed> <gates>: the paths in <changed> (`git diff --name-status`) that a gate in
@@ -264,6 +271,8 @@ merge_hold() {
   [ "$before" = "$after" ] || { hold="the PR changes the merge settings in CLAUDE.md" && return 0; }
   git -c core.quotePath=false diff --no-renames --name-status "$fork" "$start_head" > "$tmp/changed" \
     || retry "files of $start_head not listed (git diff failed)"
+  auto_ready_hold
+  [ -z "$hold" ] || return 0
   # git still quotes a name with a quote or control character in it; no gate could match that.
   if grep -q "$(printf '\t')\"" "$tmp/changed"; then
     hold="the PR changes a file whose name can't be checked against the gates" && return 0
@@ -297,6 +306,62 @@ merge_hold() {
   n=$(grep -c . "$tmp/hits")
   hold="the PR changes paths that wait for the owner: $(head -n 8 "$tmp/hits" | tr -c 'A-Za-z0-9._/+=,:~\n -' '?' | paste -sd , - | sed 's/,/, /g')"
   [ "$n" -le 8 ] || hold="$hold, and $((n - 8)) more"
+}
+
+# auto_ready_hold: sets $hold when the issue was ever auto-readied (#159) and the PR is not plainly
+# low risk. Auto-readied: an `auto-readied` label event anywhere in the timeline (it stays after
+# the label is removed), the label now, or a trusted auto-ready marker. Risk: every `risk:` label
+# the issue has or ever had, the PR's `risk:` labels and every intake result's tier; it merges on
+# its own only when at least one says none or low and none says anything else. Then no changed
+# path may match origin/<base>'s .github/gantry-risky-paths. Reads $labels and $tmp/changed.
+auto_ready_hold() {
+  gh api "repos/$repo/issues/$issue/timeline" --paginate > "$tmp/ar.raw" || retry "timeline of #$issue not read (gh api failed)"
+  ar=$(jq -rs --arg labels "$labels" '
+    if length > 0 and all(.[]; type == "array") then add else error("no JSON array") end
+    | [.[] | select(.event == "commented" and ((.author_association // "") as $a | ["OWNER", "MEMBER", "COLLABORATOR"] | index($a)))
+        | (.body // "" | split("\n") | map(rtrimstr("\r") | select(test("\\S"))) | last // "")
+        | scan("^<!-- factory:(\\{.*\\}) -->$") | .[0] | (try fromjson catch empty) | select(type == "object")] as $marks
+    | ($labels | split(",")) as $now
+    | (any(.[]; .event == "labeled" and (.label.name | strings | ascii_downcase) == "auto-readied")
+        or any($now[]; ascii_downcase == "auto-readied")
+        or any($marks[]; .kind == "auto-ready")) as $auto
+    | ([($now[] | ascii_downcase | select(startswith("risk:"))),
+       (.[] | select(.event == "labeled") | .label.name | strings | ascii_downcase | select(startswith("risk:")))
+       | ltrimstr("risk:")]
+      + [$marks[] | select(.kind == "result") | .body | strings | split("\n") | map(rtrimstr("\r"))
+          | map(select(startswith("factory-result: "))) | last // empty | ltrimstr("factory-result: ")
+          | (try fromjson catch empty) | select(type == "object" and .station == "intake") | .tier | strings]) as $tiers
+    | "\($auto) \($tiers | map(ascii_downcase | gsub("[^a-z]"; "") | if . == "" then "unknown" else . end) | unique | join(","))"' "$tmp/ar.raw" 2> /dev/null) \
+    || retry "timeline of #$issue not read: gh api printed no JSON array"
+  ar=${ar%"$cr"}
+  [ "${ar%% *}" = true ] || return 0
+  gh pr view "$pr" -R "$repo" --json labels > "$tmp/ar_pr.json" || retry "labels of PR #$pr not read (gh pr view failed)"
+  pr_tiers=$(jq -r '[.labels[]?.name | strings | ascii_downcase | select(startswith("risk:")) | ltrimstr("risk:") | gsub("[^a-z]"; "") | if . == "" then "unknown" else . end] | join(",")' "$tmp/ar_pr.json" 2> /dev/null) \
+    || retry "labels of PR #$pr not read: gh pr view printed no labels"
+  tiers=$(printf '%s,%s\n' "${ar#* }" "${pr_tiers%"$cr"}" | tr ',' '\n' | grep . | sort -u | paste -sd , -)
+  worst=
+  for t in $(printf '%s\n' "$tiers" | tr ',' ' '); do
+    case "$t" in none | low) ;; *) worst=$t ;; esac
+  done
+  if [ -z "$tiers" ]; then
+    hold="#$issue was auto-readied and has no risk tier (no risk label or intake tier), so the owner merges it (#159)" && return 0
+  fi
+  if [ -n "$worst" ]; then
+    hold="#$issue was auto-readied and is risk $worst; auto-readied work above low risk waits for the owner (#159)" && return 0
+  fi
+  listed=$(git ls-tree "origin/$base" -- .github/gantry-risky-paths) || retry ".github/gantry-risky-paths on $base not read"
+  [ -n "$listed" ] || return 0
+  git cat-file blob "$(printf '%s\n' "$listed" | awk '{ print $3 }')" > "$tmp/risky.raw" || retry ".github/gantry-risky-paths on $base not read"
+  # One glob per line, `#` comments, read as gantry reads them: a leading `/` is dropped, a glob
+  # with no `/` matches at any depth, a middle `/**/` may span no folder (`*/` here, which is
+  # broader), and `[` is literal (Next.js `[id]` folders). `**` spans directories, as a case
+  # pattern's `*` already does.
+  tr -d '\r' < "$tmp/risky.raw" | sed -e 's/[[:space:]]#.*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^#/d' \
+    -e 's|^/*||' -e '/^$/d' -e '/\//!s|^|**/|' -e 's|/\*\*/|*/|g' -e 's/\[/[[]/g' -e 's/^/any /' > "$tmp/risky"
+  gate_hits "$tmp/changed" "$tmp/risky" > "$tmp/risky.hits" \
+    || { hold="#$issue was auto-readied and .github/gantry-risky-paths on $base can't be read as globs (#159)" && return 0; }
+  [ -s "$tmp/risky.hits" ] || return 0
+  hold="#$issue was auto-readied and the PR changes risky paths: $(head -n 8 "$tmp/risky.hits" | tr -c 'A-Za-z0-9._/+=,:~\n -' '?' | paste -sd , - | sed 's/,/, /g') (#159)"
 }
 
 # park_held: leave the PR ready, say why on the issue, and end.
