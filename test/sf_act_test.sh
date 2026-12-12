@@ -1581,3 +1581,141 @@ test_a_debrief_pr_sf_ship_stopped_is_left_for_the_owner_and_lessons_complete() {
   assert_eq completed "$(status_of lessons)" "lessons"
   assert_contains "$(cat "$TEST_TMP/err")" "debrief PR #13 left for the owner"
 }
+
+# #230: the owner finishes an issue whose Done when ends in a Live check, or that is hands-on, so its
+# PR says `Refs`: a `Closes` would close it at merge, before the owner's check.
+LIVE_BODY='## Done when
+- [ ] It greets.
+- [ ] **Live check (Shin):** greet someone in the real app.
+
+Refs #3 (do not close it; its live check is the owner'"'"'s).'
+REFS_SCOPE="the issue's Done when is the scope, except the steps only the owner can take"
+
+# refuted <haystack> <needle>: fail when the needle is in the haystack.
+refuted() { case "$1" in *"$2"*) fail "found [$2] in: $1" ;; esac; }
+
+test_a_done_when_ending_in_a_live_check_opens_a_refs_pr_whose_scope_leaves_the_check_out() {
+  world
+  issue_body "$LIVE_BODY"
+  to_review
+  assert_called "gh pr create -R acme/app --draft --head app-7 --base main --title Greet people --body-file -"
+  assert_contains "$(fake_stdin)" "Refs #7"
+  assert_contains "$(fake_stdin)" "$REFS_SCOPE"
+  refuted "$(fake_stdin)" "Closes #7"
+}
+
+test_a_hands_on_issue_opens_a_refs_pr() {
+  world
+  echo "ready,hands-on" | fixture gh issue view 7 -R "$REPO" --json labels -q '[.labels[].name] | join(",")'
+  to_review
+  assert_contains "$(fake_stdin)" "Refs #7"
+  refuted "$(fake_stdin)" "Closes #7"
+}
+
+test_a_live_check_that_is_not_the_last_done_when_item_keeps_closes() {
+  world
+  issue_body '## Done when
+- [ ] Live check: it greets.
+- [ ] A test covers the greeting.
+
+## Notes
+- Live check later.'
+  to_review
+  assert_contains "$(fake_stdin)" "Closes #7"
+  refuted "$(fake_stdin)" "Refs #7"
+}
+
+test_a_round_two_gate_turns_a_closes_pr_for_a_live_check_issue_into_refs() {
+  world
+  issue_body "$LIVE_BODY"
+  to_review
+  printf 'Closes #7\n\n## Scope\nBuilt by the factory for #7; the issue'"'"'s Done when is the scope.\n' \
+    | fixture gh pr view 12 -R "$REPO" --json body -q .body
+  fixture gh pr edit 12 -R "$REPO" --body-file - < /dev/null
+  finish review 'factory-result: {"station":"review","status":"findings","head_sha":"abc","comment_url":"u","findings":1}' failed
+  acts
+  echo "PASS" | fixture gantry-gate-evidence --force-with-lease
+  : > "$FAKE_LOG.stdin"
+  finish 'build r2' "$BUILT"
+  acts
+  assert_called "gh pr edit 12 -R acme/app --body-file -"
+  assert_contains "$(fake_stdin)" "Refs #7"
+  assert_contains "$(fake_stdin)" "$REFS_SCOPE"
+  assert_eq dispatched "$(status_of 'review r2')" "review r2"
+}
+
+# body_fix_seen: the timeline (a fixture here) shows the body-fix marker sf-act posted, as GitHub's would.
+body_fix_seen() {
+  bm=$(posted_of body-fix | sed -n 's/^<!-- factory:\(.*\) -->$/\1/p' | tail -n 1)
+  [ -n "$bm" ] || fail "no body-fix marker posted"
+  timeline "[$READY_EVENT,$(marker_comment "$bm" 2026-11-02T00:00:00Z)]"
+}
+
+# body_fixture: PR 12's body says Closes, and it may be edited.
+body_fixture() {
+  printf 'Closes #7\n\n## Scope\nBuilt by the factory for #7; the issue'"'"'s Done when is the scope.\n' \
+    | fixture gh pr view 12 -R "$REPO" --json body -q .body
+  fixture gh pr edit 12 -R "$REPO" --body-file - < /dev/null
+}
+
+test_a_review_whose_only_finding_is_the_closing_keyword_swaps_it_and_continues() {
+  world
+  to_review
+  body_fixture
+  : > "$FAKE_LOG.stdin"
+  finish review 'factory-result: {"station":"review","status":"findings","head_sha":"abc","comment_url":"u","findings":1,"body_only":true,"refs":true}' failed
+  acts
+  assert_called "gh pr edit 12 -R acme/app --body-file -"
+  assert_contains "$(fake_stdin)" "Refs #7"
+  assert_contains "$(result_of review)" '"status":"body-fixed"'
+  assert_eq 0 "$(count_calls 'sf-stop')" "sf-stop calls"
+  assert_eq dispatched "$(status_of verify)" "verify"
+}
+
+test_a_round_two_verify_whose_only_finding_is_the_closing_keyword_runs_again_once_then_stops() {
+  world
+  to_review
+  body_fixture
+  finish review 'factory-result: {"station":"review","status":"findings","head_sha":"abc","comment_url":"u","findings":1}' failed
+  acts
+  echo "PASS" | fixture gantry-gate-evidence --force-with-lease
+  finish 'build r2' "$BUILT"
+  acts
+  finish 'review r2' "$CLEAN"
+  acts
+  first=$(dispatch_of 'verify r2')
+  : > "$FAKE_LOG.stdin"
+  only_refs='factory-result: {"station":"verify","status":"FAIL","verdict":"FAIL","head_sha":"abc","comment_url":"https://x/c2","body_only":true,"refs":true}'
+  finish 'verify r2' "$only_refs" failed
+  acts
+  assert_eq 0 "$(count_calls 'sf-stop')" "sf-stop calls"
+  assert_contains "$(fake_stdin)" "Refs #7"
+  assert_contains "$(posted_of body-fix)" "runs verify again once"
+  assert_eq dispatched "$(status_of 'verify r2')" "verify r2"
+  [ "$(dispatch_of 'verify r2')" != "$first" ] || fail "verify r2 was not dispatched again"
+  assert_eq 1 "$(count_titled 'verify r2')" "verify r2 tasks"
+  # The same finding again after the fix is not mechanical any more: round 2 stops.
+  body_fix_seen
+  finish 'verify r2' "$only_refs" failed
+  acts
+  assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" "verify r2: FAIL in round 2 (https://x/c2)"
+}
+
+test_a_body_fix_that_died_before_verify_went_ready_is_finished_by_the_next_fire() {
+  world
+  to_review
+  body_fixture
+  finish review "$CLEAN"
+  acts
+  comment_fails_after status 0
+  finish verify 'factory-result: {"station":"verify","status":"FAIL","verdict":"FAIL","head_sha":"abc","comment_url":"u","body_only":true,"refs":true}' failed
+  act
+  comment_ok status
+  assert_eq 1 "$(posted_of body-fix | grep -c 'runs verify again')" "body-fix comments"
+  assert_eq failed "$(status_of verify)" "verify after the failed fire"
+  body_fix_seen
+  acts
+  assert_eq 1 "$(posted_of body-fix | grep -c 'runs verify again')" "body-fix comments after the next fire"
+  assert_eq dispatched "$(status_of verify)" "verify"
+  assert_eq 0 "$(count_calls 'sf-stop')" "sf-stop calls"
+}
