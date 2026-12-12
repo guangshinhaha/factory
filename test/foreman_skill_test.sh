@@ -179,3 +179,9 @@ test_a_fire_that_requests_a_dispatch_skips_the_triage_scan_but_still_prints_its_
   assert_not_called "sf-triage $REPO"
   [ ! -e "$T" ] || fail "$T was not removed"
 }
+
+# #170: a new batch replaces the older ones, so step 7 settles them right after a launch.
+test_step_7_settles_older_batch_threads_after_a_launch() {
+  s=$(cat "$FACTORY_ROOT/skills/foreman/SKILL.md")
+  assert_contains "$s" 'Right after a launch, settle the older batches (#170): `t3_thread_organize` with `action` `settle`'
+}
