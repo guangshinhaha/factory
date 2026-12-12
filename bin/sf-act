@@ -19,8 +19,11 @@
 #              verify and ship
 #   lessons    pushes debrief's notes as a docs PR, files general lessons as shinstack friction, and ships
 #              the docs PR with `sf-ship --debrief` (merged, parked or left for the owner; waiting: next fire)
-# A review whose findings all need only PR body text reports `body_only` + `body_append`: sf-act
-# appends the text to the PR body and carries on, in any round (#53).
+# A review or verify whose findings all need only PR body text reports `body_only` with `body_append`
+# and/or `refs` (#53, #230): sf-act appends the text or turns the closing keyword into `Refs`, in any
+# round; a review then carries on, and a verify runs once more at the same head. The gate opens the PR
+# with `Refs #N`, not `Closes`, for an issue only the owner can finish (hands-on, live-check, or a
+# Done when whose last item is a Live check).
 # Round 2 tasks (after review findings or a verify FAIL in round 1) carry the suffix ` r2`.
 # Every inline step creates its children with deps on itself and checks for them first, so a
 # step that dies midway is redone without doubling anything. sf-act binds the Run before each
@@ -724,6 +727,50 @@ step_post_plan() {
   done_with "$2" "plan posted"
 }
 
+# pr_body: the body of the PR the gate opens. The issue's Done when is its scope.
+pr_body() { printf 'Closes #%s\n\n## Scope\nBuilt by the factory for #%s; the issue'"'"'s Done when is the scope.\n' "$issue" "$issue"; }
+
+# needs_refs <labels> <issue body file>: only the owner can finish the issue, so its PR must say
+# `Refs #N`, never close it at merge (#230): it carries `hands-on` or `live-check`, or the last
+# item of its Done when is a Live check.
+needs_refs() {
+  case ",$1," in *,hands-on,* | *,live-check,*) return 0 ;; esac
+  tr -d '\r' < "$2" | awk '
+    { l = tolower($0) }
+    l ~ /^(#+[ \t]*|\*\*)?done when/ { dw = 1; last = ""; next }
+    dw && /^#/ { dw = 0 }
+    dw && l ~ /^[ \t]*([-*+]|[0-9]+[.)])[ \t]/ { last = l }
+    END {
+      sub(/^[ \t]*([-*+]|[0-9]+[.)])[ \t]+(\[[ x]\][ \t]+)?(\*\*)?/, "", last)
+      exit !(last ~ /^live check/)
+    }'
+}
+
+# refs_body: a PR body on stdin, with every closing keyword GitHub honours for the issue turned into
+# `Refs #N` (any case; `#N`, `owner/repo#N` or the issue's URL; a loop, so keywords side by side all
+# go), and the factory's Scope line narrowed to leave out the steps only the owner can take.
+refs_body() {
+  rb_repo=$(printf '%s' "$repo" | sed 's/[.]/[.]/g')
+  rb_kw='[Cc][Ll][Oo][Ss][Ee]([Ss]|[Dd])?|[Ff][Ii][Xx]([Ee][Ss]|[Ee][Dd])?|[Rr][Ee][Ss][Oo][Ll][Vv][Ee]([Ss]|[Dd])?'
+  rb_ref="(#|$rb_repo#|[Hh][Tt][Tt][Pp][Ss]://[Gg][Ii][Tt][Hh][Uu][Bb][.][Cc][Oo][Mm]/$rb_repo/issues/)"
+  sed -E \
+    -e ':a' \
+    -e "s,(^|[^[:alnum:]_])($rb_kw):?[[:space:]]+$rb_ref$issue([^0-9]|\$),\1Refs #$issue\7," \
+    -e 'ta' \
+    -e "s/the issue's Done when is the scope\.\$/the issue's Done when is the scope, except the steps only the owner can take (its live check, or what makes it hands-on). The issue stays open for them./"
+}
+
+# refs_fix <pr>: the PR body through refs_body, written back when that changed it.
+refs_fix() {
+  rf_body=$(gh pr view "$1" -R "$repo" --json body -q .body) || { log "body of PR $1 not read"; return 1; }
+  strip_cr rf_body
+  rf_new=$(printf '%s\n' "$rf_body" | refs_body)
+  [ "$rf_new" != "$rf_body" ] || return 0
+  printf '%s\n' "$rf_new" | gh pr edit "$1" -R "$repo" --body-file - > /dev/null 2> "$tmp/err" \
+    || { log "body of PR $1 not edited: $(first "$tmp/err")"; return 1; }
+  log "#$issue: PR $1 now says Refs #$issue, not a closing keyword"
+}
+
 step_gate() {
   title=$(title_of "$2")
   rd=$(round_of "$title")
@@ -734,6 +781,7 @@ step_gate() {
   wt=$(branch_wt "$b")
   [ -n "$wt" ] || { give_up "$2" gate "no worktree on branch $b"; return 1; }
   labels=$(gh issue view "$issue" -R "$repo" --json labels -q '[.labels[].name] | join(",")') || { log "labels of #$issue not read"; return 1; }
+  labels=${labels%"$cr"}
   run=$1 t=$2
   set -- --force-with-lease
   case ",$labels," in *,bug,*) set -- "$@" --bug ;; esac
@@ -754,13 +802,21 @@ step_gate() {
   esac
   stage evidence
   pr=$(open_pr "$b") || { log "open PRs for $b not listed"; return 1; }
+  gh issue view "$issue" -R "$repo" --json body -q .body > "$tmp/ibody" 2> "$tmp/err" \
+    || { log "body of #$issue not read: $(first "$tmp/err")"; return 1; }
   if [ -z "$pr" ]; then
     it=$(gh issue view "$issue" -R "$repo" --json title -q .title) || { log "title of #$issue not read"; return 1; }
     def=$(default_ref) || return 1
-    printf 'Closes #%s\n\n## Scope\nBuilt by the factory for #%s; the issue'"'"'s Done when is the scope.\n' "$issue" "$issue" \
-      | gh pr create -R "$repo" --draft --head "$b" --base "${def#origin/}" --title "$it" --body-file - > /dev/null 2> "$tmp/err" \
+    if needs_refs "$labels" "$tmp/ibody"; then
+      pr_body | refs_body
+    else
+      pr_body
+    fi | gh pr create -R "$repo" --draft --head "$b" --base "${def#origin/}" --title "$it" --body-file - > /dev/null 2> "$tmp/err" \
       || { log "PR for $b not opened: $(first "$tmp/err")"; return 1; }
     log "#$issue: opened a draft PR for $b"
+  elif needs_refs "$labels" "$tmp/ibody"; then
+    # A PR opened before #230, or edited since, may still close the issue: a later round puts Refs back.
+    refs_fix "$pr" || return 1
   fi
   review_tasks "$run" "$t" "$rd" || return 1
   done_with "$t" "PASS"
@@ -1265,9 +1321,16 @@ act_stop() {
       fi
       ;;
     findings | FAIL)
-      if [ "$st" = review ] && [ -n "$(rget "$rj" .body_append)" ] && [ "$(rget "$rj" .body_only)" = true ]; then
-        body_fix "$run" "$t" "$rj"
-        return
+      # Every finding needs only PR body text (#53), such as the closing keyword (#230): sf-act
+      # fixes the body. A verify that failed this way once already falls through (body_fix returns 2).
+      if [ "$(rget "$rj" .body_only)" = true ] && { [ -n "$(rget "$rj" .body_append)" ] || [ "$(rget "$rj" .refs)" = true ]; }; then
+        case "$st" in
+          review | verify)
+            bf_rc=0
+            body_fix "$run" "$t" "$rj" || bf_rc=$?
+            [ "$bf_rc" = 2 ] || return "$bf_rc"
+            ;;
+        esac
       fi
       if [ "$(round_of "$title")" = 2 ]; then
         stop_now "$title: $status in round 2 ($(rget "$rj" .comment_url))" >&2
@@ -1279,25 +1342,50 @@ act_stop() {
   esac
 }
 
-# body_fix <run> <review task> <its result>: every finding needs only PR body text (#53). The
-# review station is read-only, so sf-act appends its `body_append` to the PR body (once: a crash
-# before the task completes finds the text already there) and completes the review without a
-# round: the next station sees the fixed body at the same head.
+# body_fix <run> <review or verify task> <its result>: every finding needs only PR body text: the
+# closing keyword (`refs`, #230) or text to append (`body_append`, #53). The stations are read-only,
+# so sf-act fixes the body (a crash before the task moves on finds it already fixed). A review then
+# completes without a round: the next station sees the fixed body at the same head. A verify's FAIL
+# verdict still stands at that head, so the verify runs once more; one that fails again this way
+# returns 2 and is treated like any other FAIL. The `body-fix` marker names the dispatch that failed,
+# so a fire that died before the task went ready finishes the step and posts nothing twice.
 body_fix() {
   bind "$1" || return 1
+  bf_st=$(station_of "$(title_of "$2")")
+  if [ "$bf_st" = verify ]; then
+    bf_d=$(task_dispatch "$2")
+    [ -n "$bf_d" ] || { log "dispatch of task $2 not read; next fire retries the body fix"; return 1; }
+    bf_marks=$(markers_since_ready "$repo" "$issue") || { log "timeline of #$issue not read"; return 1; }
+    bf_seen=$(printf '%s\n' "$bf_marks" | jq -r --arg t "$2" '[.[] | select(.kind == "body-fix" and .task == $t) | .dispatch] | last // empty')
+    bf_seen=${bf_seen%"$cr"}
+    if [ -n "$bf_seen" ] && [ "$bf_seen" != "$bf_d" ]; then return 2; fi
+  fi
   bf_pr=$(open_pr "$(branch)") || { log "open PRs for $(branch) not listed"; return 1; }
-  [ -n "$bf_pr" ] || { give_up "$2" review "no open PR on $(branch) for the body fix"; return 1; }
+  [ -n "$bf_pr" ] || { give_up "$2" "$bf_st" "no open PR on $(branch) for the body fix"; return 1; }
   bf_add=$(rget "$3" .body_append)
   bf_body=$(gh pr view "$bf_pr" -R "$repo" --json body -q .body) || { log "body of PR $bf_pr not read"; return 1; }
-  case "$bf_body" in
+  strip_cr bf_body
+  bf_new=$bf_body
+  if [ "$(rget "$3" .refs)" = true ]; then bf_new=$(printf '%s\n' "$bf_new" | refs_body); fi
+  case "$bf_new" in
     *"$bf_add"*) ;;
-    *)
-      printf '%s\n\n%s\n' "$bf_body" "$bf_add" | gh pr edit "$bf_pr" -R "$repo" --body-file - > /dev/null 2> "$tmp/err" \
-        || { log "body of PR $bf_pr not edited: $(first "$tmp/err")"; return 1; }
-      log "#$issue: appended the review's body fix to PR $bf_pr"
-      ;;
+    *) bf_new=$(printf '%s\n\n%s' "$bf_new" "$bf_add") ;;
   esac
-  done_with "$2" "factory-result: {\"station\":\"review\",\"status\":\"body-fixed\",\"was\":$3}"
+  if [ "$bf_new" != "$bf_body" ]; then
+    printf '%s\n' "$bf_new" | gh pr edit "$bf_pr" -R "$repo" --body-file - > /dev/null 2> "$tmp/err" \
+      || { log "body of PR $bf_pr not edited: $(first "$tmp/err")"; return 1; }
+    log "#$issue: fixed the body of PR $bf_pr for the $bf_st finding"
+  fi
+  if [ "$bf_st" != verify ]; then
+    done_with "$2" "factory-result: {\"station\":\"review\",\"status\":\"body-fixed\",\"was\":$3}"
+    return
+  fi
+  if [ -z "$bf_seen" ]; then
+    printf 'factory: verify'"'"'s only finding was in the PR body, which the factory fixed (%s); it runs verify again once.\n\n<!-- factory:{"kind":"body-fix","task":"%s","dispatch":"%s"} -->\n' \
+      "$(rget "$3" .comment_url)" "$2" "$bf_d" | comment || return 1
+  fi
+  orch_task_ready "$2" > /dev/null 2> "$tmp/err" || { log "task $2 not set ready: $(first "$tmp/err")"; return 1; }
+  act_advance "$1" "$2"
 }
 
 # rework <run> <failed task> <its result>: round 2. New build r2 + gate r2 first (deps on the

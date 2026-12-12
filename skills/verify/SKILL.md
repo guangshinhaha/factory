@@ -32,4 +32,5 @@ Read `<shinstack>/playbooks/ship.md`, section "Verifier", and do its steps 3 to 
 Success statuses: `PASS` and `PASS+NOTES`. `FAIL` and `stop` count as failed.
 
 - verdict: `{"station":"verify","status":"PASS","verdict":"PASS","head_sha":"<sha>","comment_url":"<url>"}` (status and verdict are the same word)
+- `FAIL` whose every blocking item is fixed by PR body text alone (the body closes the issue with `Closes #N` where the repo's rules want `Refs #N`, as for a live check the owner runs; or a section to add): add `"body_only":true`, then `"refs":true` for the closing keyword and `"body_append":"<markdown to add>"` for text. The factory fixes the body and runs verify once more at the same head. Leave all three out if any blocking item needs code or a test.
 - `stop`: `{"station":"verify","status":"stop","reason":"head moved: PR is at <sha>, worktree at <sha>"}`

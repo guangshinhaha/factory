@@ -83,10 +83,13 @@ world() {
   timeline "[$READY_EVENT]"
   echo ready | fixture gh issue view 7 -R "$REPO" --json labels -q '[.labels[].name] | join(",")'
   echo "Greet people" | fixture gh issue view 7 -R "$REPO" --json title -q .title
+  issue_body 'Done when: it greets'
   open_pr app-7 ''
   open_pr debrief-app-7 ''
 }
 
+# issue_body <text>: the body sf-act's gate reads to pick the PR's closing keyword (#230).
+issue_body() { printf '%s\n' "$1" | fixture gh issue view 7 -R "$REPO" --json body -q .body; }
 issues() { printf '%s\n' "$1" | fixture gh issue list -R "$REPO" --state open --limit 1000 --json number,labels,body,updatedAt; }
 prs() { printf '%s\n' "$1" | fixture gh pr list -R "$REPO" --state open --limit 1000 --json number,headRefName,isCrossRepository,statusCheckRollup; }
 timeline() { printf '%s\n' "$1" | fixture gh api "repos/$REPO/issues/7/timeline" --paginate; }
