@@ -1739,3 +1739,44 @@ test_refs_body_turns_every_closing_form_for_the_issue_into_refs_and_leaves_the_r
     assert_eq "$f" "$(printf '%s\n' "$f" | refs_body)" "untouched [$f]"
   done
 }
+
+# #229: a repo can give an issue more review rounds than 2 with one CLAUDE.md line.
+test_a_factory_review_rounds_line_gives_a_third_round_and_the_last_round_stops() {
+  world
+  claude_md "$(printf 'shinstack-mode: auto\nfactory-review-rounds: 3')"
+  to_review
+  echo "PASS" | fixture gantry-gate-evidence --force-with-lease
+  finish review 'factory-result: {"station":"review","status":"findings","head_sha":"abc","comment_url":"u","findings":1}' failed
+  acts
+  assert_contains "$(spec_of 'build r2')" "- Round: 2 of 3"
+  finish 'build r2' "$BUILT"
+  acts
+  finish 'review r2' "$CLEAN"
+  acts
+  finish 'verify r2' 'factory-result: {"station":"verify","status":"FAIL","verdict":"FAIL","head_sha":"abc","comment_url":"https://x/c2"}' failed
+  acts
+  assert_eq 0 "$(count_calls 'sf-stop')" "sf-stop calls after round 2"
+  assert_contains "$(result_of 'verify r2')" '"status":"reworked"'
+  assert_eq dispatched "$(status_of 'build r3')" "build r3"
+  assert_contains "$(spec_of 'build r3')" "- Round: 3 of 3"
+  finish 'build r3' "$BUILT"
+  acts
+  assert_contains "$(spec_of 'review r3')" "- Round: 3 of 3"
+  finish 'review r3' "$CLEAN"
+  acts
+  finish 'verify r3' 'factory-result: {"station":"verify","status":"FAIL","verdict":"FAIL","head_sha":"abc","comment_url":"https://x/c3"}' failed
+  acts
+  assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" "verify r3: FAIL in round 3 (https://x/c3), the last of 3."
+  assert_eq 0 "$(count_titled 'build r4')" "build r4 tasks"
+}
+
+test_a_malformed_review_rounds_line_stops_instead_of_guessing() {
+  world
+  claude_md "$(printf 'shinstack-mode: auto\nfactory-review-rounds: many')"
+  acts
+  finish intake "$GO"
+  act
+  assert_eq failed "$(status_of route)" "route"
+  assert_eq none "$(status_of build)" "build"
+  assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" "CLAUDE.md line [factory-review-rounds: many] is not factory-review-rounds: <1-5>"
+}

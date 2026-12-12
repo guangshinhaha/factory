@@ -2,6 +2,8 @@
 # sf-autoready: may the factory label an issue `ready` by itself (#159)? The one place that decides;
 # triage proposes, this script refuses anything outside the rules.
 # Usage: sf-autoready check owner/repo              the repo-wide rules only: ON, or OFF: <why>
+#        sf-autoready idle owner/repo               for the foreman's idle line (#229): `auto-ready off: <why>`
+#                                                   when the repo opted in and a rule holds it off; else nothing
 #        sf-autoready check owner/repo N [opts]     every rule for issue N, no writes: ELIGIBLE #N
 #        sf-autoready ready owner/repo N [opts]     every rule again, then readies it: READIED #N
 # opts:  --done-when FILE   a Done when the factory drafted, for an issue without one
@@ -43,8 +45,9 @@
 # comment on the issue, the drafted text into the body, then `auto-readied` and `ready` in one edit.
 # sf-ship parks the PR of an issue that was ever auto-readied at moderate or high risk (#159).
 #
+# Each OFF says what turns auto-ready back on.
 # Last line of stdout: ON, OFF: <why>, ELIGIBLE #N, READIED #N or REFUSED: <why>.
-# Exit 0: on, eligible or readied. 1: off or refused; nothing written. 2: bad arguments, or a read
+# Exit 0: on, eligible or readied (idle: always, unless a read failed). 1: off or refused; nothing written. 2: bad arguments, or a read
 # or write failed (stderr says which; a failed write may have left the marker).
 set -u
 
@@ -57,10 +60,10 @@ need_jq
 DAY_CAP=3
 FLIGHT_CAP=1
 
-usage="usage: sf-autoready check owner/repo [N [--done-when FILE] [--decided FILE]] | sf-autoready ready owner/repo N [--done-when FILE] [--decided FILE]"
+usage="usage: sf-autoready check owner/repo [N [--done-when FILE] [--decided FILE]] | sf-autoready ready owner/repo N [--done-when FILE] [--decided FILE] | sf-autoready idle owner/repo"
 cmd=${1:-}
 case "$cmd" in
-  check | ready) shift ;;
+  check | ready | idle) shift ;;
   *) usage_error "$usage" ;;
 esac
 [ $# -ge 1 ] || usage_error "$usage"
@@ -75,7 +78,8 @@ if [ $# -gt 0 ] && is_number "$1"; then
   issue=$1
   shift
 fi
-[ -n "$issue" ] || [ "$cmd" = check ] || usage_error "$usage"
+[ -n "$issue" ] || [ "$cmd" != ready ] || usage_error "$usage"
+[ -z "$issue" ] || [ "$cmd" != idle ] || usage_error "$usage"
 drafted='' decided=''
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -98,6 +102,10 @@ broken() {
   exit 2
 }
 off() {
+  if [ "$cmd" = idle ]; then
+    echo "auto-ready off: $*"
+    exit 0
+  fi
   echo "OFF: $*"
   exit 1
 }
@@ -139,9 +147,13 @@ tries=$(grep -c . "$tmp/optin")
 exact=$(grep -Ec '^[[:space:]]*factory-auto-ready:[[:space:]]*true[[:space:]]*$' "$tmp/optin")
 case "$tries:$exact" in
   1:1) ;;
-  0:*) off "CLAUDE.md on $branch has no factory-auto-ready line" ;;
-  1:0) off "the factory-auto-ready line in CLAUDE.md on $branch is not exactly 'factory-auto-ready: true'" ;;
-  *) off "CLAUDE.md on $branch has $tries factory-auto-ready lines, not one" ;;
+  0:*)
+    # Not opted in: nothing for the idle line to explain.
+    [ "$cmd" != idle ] || exit 0
+    off "CLAUDE.md on $branch has no factory-auto-ready line; add 'factory-auto-ready: true' to opt in"
+    ;;
+  1:0) off "the factory-auto-ready line in CLAUDE.md on $branch is not exactly 'factory-auto-ready: true'; make it so to turn it on" ;;
+  *) off "CLAUDE.md on $branch has $tries factory-auto-ready lines, not one; keep only 'factory-auto-ready: true' to turn it on" ;;
 esac
 
 # REST, not `gh issue list`: it carries author_association and bodies, and never uses search.
@@ -164,11 +176,12 @@ st=$(jq -r --slurpfile c "$tmp/comments.json" "$MARKS"'
   "$tmp/open.json" 2> /dev/null) || broken "open issues not read: unexpected shape"
 kill='' stuck='' flight=0 flight_list='' day=0
 eval "${st%"$cr"}"
-[ -z "$kill" ] || off "kill switch: $kill is labelled auto-ready-off"
-[ -z "$stuck" ] || off "auto-readied $stuck stopped as needs-shin; auto-ready stays off until the owner clears it"
-[ "$flight" -lt "$FLIGHT_CAP" ] || off "cap: $flight_list already auto-readied and in flight (at most $FLIGHT_CAP)"
-[ "$day" -lt "$DAY_CAP" ] || off "cap: $day issues auto-readied in the last 24 hours (at most $DAY_CAP)"
+[ -z "$kill" ] || off "kill switch: $kill is labelled auto-ready-off; removing that label turns it back on"
+[ -z "$stuck" ] || off "auto-readied $stuck stopped as needs-shin; it turns back on once $stuck has no needs-shin label (answer it in triage) or is closed"
+[ "$flight" -lt "$FLIGHT_CAP" ] || off "cap: $flight_list already auto-readied and in flight (at most $FLIGHT_CAP); it turns back on once that closes or goes to icebox"
+[ "$day" -lt "$DAY_CAP" ] || off "cap: $day issues auto-readied in the last 24 hours (at most $DAY_CAP); it turns back on as the oldest passes 24 hours"
 
+if [ "$cmd" = idle ]; then exit 0; fi
 if [ -z "$issue" ]; then
   echo ON
   exit 0

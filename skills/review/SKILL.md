@@ -18,7 +18,7 @@ You review code you did not write. You find what is wrong and prove it; you don'
    - `medium`: the same at medium depth: also behaviour across modules, error paths and the tests' reach. If the tests are thin, go a level deeper.
    - `high`: read `<shinstack>/skills/blast-radius/SKILL.md` and follow it, then `<shinstack>/skills/interrogate/SKILL.md`. Where it says to spawn adversaries and you can't, run at least two attack angles yourself.
 4. **Prove each finding** with a run: a failing test, a repro script or command output (keep repros outside the worktree, in a temp dir). A finding you didn't run is a note, not a finding. Blocking means a failing run, a bug a user would hit, a broken gate or an unmet Done when item. Everything else is a note.
-5. **Round 2** (the brief says so): find your round-1 comment on the PR. Check each of its findings at the new head, then review what changed since.
+5. **Round 2 or later** (the brief says so): find your comment from the round before on the PR. Check each of its findings at the new head, then review what changed since.
 6. **Check Pullfrog's findings** (section below). Do this after your own review, so its threads don't steer yours.
 7. **Post one PR comment** with `gh pr comment <pr> -R <repo> --body-file <file>`:
 

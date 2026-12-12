@@ -60,7 +60,8 @@ marks=$(markers_since_ready "$repo" "$issue") || die "timeline of #$issue not re
 if printf '%s\n' "$marks" | jq -e 'any(.[]; .kind == "stop")' > /dev/null; then
   echo "$me: #$issue already has a stop comment since it was last labelled ready"
 else
-  why="the factory stopped and does not retry on its own; the cause is named above."
+  # shellcheck disable=SC2016 # backticks are Markdown
+  why="the factory stopped and does not retry on its own; the cause is named above. To build it again, swap both labels in one step: \`gh issue edit $issue -R $repo --remove-label needs-shin --add-label ready\`. Removing \`needs-shin\` alone leaves the issue idle: only \`ready\` starts it (#229)."
   mark='{"kind":"stop"}'
   if [ -n "$cause" ]; then
     why="the cause looks like $cause, not a decision about the PR. The factory labels the issue ready again after about 30 minutes, up to 3 times; then it stays stopped."

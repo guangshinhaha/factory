@@ -120,12 +120,17 @@ STUB
 echo "sf-triage $*" >> "$FAKE_LOG"
 echo '{"send":false}'
 STUB
+  cat > "$TEST_TMP/fb/sf-autoready" <<STUB
+#!/bin/sh
+echo "sf-autoready \$*" >> "\$FAKE_LOG"
+[ -z '${AUTOREADY_LINE:-}' ] || echo '${AUTOREADY_LINE:-}'
+STUB
   cat > "$TEST_TMP/fb/gh" <<'STUB'
 #!/bin/sh
 echo "gh $*" >> "$FAKE_LOG"
 echo '[]'
 STUB
-  chmod +x "$TEST_TMP/fb/sf-watch" "$TEST_TMP/fb/sf-act" "$TEST_TMP/fb/sf-heartbeat" "$TEST_TMP/fb/sf-triage" "$TEST_TMP/fb/sf-version" "$TEST_TMP/fb/gh"
+  chmod +x "$TEST_TMP/fb/sf-watch" "$TEST_TMP/fb/sf-act" "$TEST_TMP/fb/sf-heartbeat" "$TEST_TMP/fb/sf-triage" "$TEST_TMP/fb/sf-version" "$TEST_TMP/fb/sf-autoready" "$TEST_TMP/fb/gh"
   T=$(mktemp -d)
   [ -z "${SUMMARY_JSON:-}" ] || printf '%s\n' "$SUMMARY_JSON" > "$T/summary.json"
   step2_block 3 | FPROMPT=$FPROMPT awk -v repo="$REPO" '
@@ -167,8 +172,26 @@ test_step_4_prints_the_idle_line_from_the_state_summary_and_step_8_puts_it_on_th
 
 test_step_4_prints_no_idle_line_when_the_summary_has_none() {
   SUMMARY_JSON='{"free":2,"starts":0,"live":0,"checks":0,"acts":0,"idle":""}'
+  AUTOREADY_LINE='auto-ready off: x'
   fire_block ''
-  case $out in *"idle "*) fail "an empty idle line was printed: $out" ;; esac
+  case $out in *"idle "* | *"auto-ready off"*) fail "an empty idle line was printed: $out" ;; esac
+  assert_eq 0 "$(count_calls 'sf-autoready')" "sf-autoready calls without an idle line"
+}
+
+# #229: the idle line ends with why auto-ready is off, from sf-autoready idle.
+test_step_4_ends_the_idle_line_with_why_auto_ready_is_off() {
+  SUMMARY_JSON='{"free":2,"starts":0,"live":0,"checks":0,"acts":0,"idle":"idle 2 of 2 slots: 3 ready issues held."}'
+  AUTOREADY_LINE='auto-ready off: auto-readied #4 stopped as needs-shin; it turns back on once #4 has no needs-shin label (answer it in triage) or is closed'
+  fire_block ''
+  assert_called "sf-autoready idle $REPO"
+  assert_contains "$out" "idle 2 of 2 slots: 3 ready issues held. auto-ready off: auto-readied #4 stopped as needs-shin; it turns back on once #4"
+}
+
+# #229: two overlapping fires launched two batches for the same issues; step 7 re-checks first.
+test_step_7_checks_for_the_batch_thread_again_just_before_launching() {
+  s=$(cat "$FACTORY_ROOT/skills/foreman/SKILL.md")
+  assert_contains "$s" 'first `t3_thread_list` with `titleContains` set to that `title`'
+  assert_contains "$s" 'skip this step (no launch, no `sent`)'
 }
 
 test_a_fire_that_requests_a_dispatch_skips_the_triage_scan_but_still_prints_its_requests() {
