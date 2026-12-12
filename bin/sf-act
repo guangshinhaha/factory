@@ -25,7 +25,7 @@
 # with `Refs #N`, not `Closes`, for an issue only the owner can finish (hands-on, live-check, or a
 # Done when whose last item is a Live check).
 # Round k tasks (after review findings or a verify FAIL in round k-1) carry the suffix ` r<k>`. A repo
-# gets 2 rounds, or what one `factory-review-rounds: <1-5>` line in CLAUDE.md on its default branch says (#229).
+# gets 2 rounds, or what one `factory-review-rounds: N` line (1 to 5) in CLAUDE.md on its default branch says (#229).
 # Every inline step creates its children with deps on itself and checks for them first, so a
 # step that dies midway is redone without doubling anything. sf-act binds the Run before each
 # change.
@@ -724,8 +724,7 @@ review_tasks() {
 
 step_route() {
   if ! ij=$(need_result "$(find_task intake)" intake); then give_up "$2" route "$ij"; return 1; fi
-  # A bad factory-review-rounds line stops here, once, not at every later brief (#229).
-  rr=$(review_rounds) || { give_up "$2" route "$rr"; return 1; }
+  rounds_ok "$2" route || return 1
   rload "$ij"
   rt_tier=$(rget "$ij" .tier)
   rt_work=$(rget "$ij" .work_type)
@@ -751,7 +750,15 @@ step_route() {
   done_with "$2" "routed"
 }
 
+# rounds_ok <task> <station>: a bad factory-review-rounds line (#229) gives the task up with the line
+# named, before a step renders a build or review brief; a brief can't render without it, so a line
+# broken mid-run would otherwise fail the same step on every fire.
+rounds_ok() {
+  ro_why=$(review_rounds) || { give_up "$1" "$2" "$ro_why"; return 1; }
+}
+
 step_post_plan() {
+  rounds_ok "$2" post-plan || return 1
   p=$(find_task plan)
   if ! pj=$(need_result "$p" plan); then give_up "$2" post-plan "$pj"; return 1; fi
   marks=$(markers_since_ready "$repo" "$issue") || { log "timeline of #$issue not read"; return 1; }
@@ -808,6 +815,7 @@ refs_fix() {
 }
 
 step_gate() {
+  rounds_ok "$2" gate || return 1
   title=$(title_of "$2")
   rd=$(round_of "$title")
   bt=$(jq -r --arg t "$2" '.result.tasks[] | select(.id == $t) | (try (.deps | fromjson) catch []) | .[0] // empty' "$tmp/tasks.json")
@@ -881,6 +889,7 @@ step_ship() {
       ;;
     1) failed_with "$2" "factory-result: {\"station\":\"ship\",\"status\":\"stop\",\"reason\":$(js "${last#STOPPED: }")}" ;;
     3)
+      rounds_ok "$2" ship || return 1
       # The round of the verify this ship follows.
       rd=$(round_of "$(title_of "$(jq -r --arg t "$2" '.result.tasks[] | select(.id == $t) | (try (.deps | fromjson) catch []) | .[0] // empty' "$tmp/tasks.json" | tr -d '\r')")")
       review_tasks "$1" "$2" "$rd" || return 1

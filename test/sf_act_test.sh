@@ -1804,3 +1804,17 @@ test_a_malformed_review_rounds_line_stops_instead_of_guessing() {
   assert_eq none "$(status_of build)" "build"
   assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" "CLAUDE.md line [factory-review-rounds: many] is not factory-review-rounds: N, with N from 1 to 5"
 }
+
+# Review round 2 on #233: a bad line written mid-run stops the issue at the next step that renders a
+# brief, with the line named, instead of failing that step on every fire.
+test_a_bad_rounds_line_written_mid_run_stops_at_the_gate_naming_it() {
+  world
+  claude_md "$(printf 'shinstack-mode: auto\nfactory-review-rounds: 3')"
+  to_build
+  claude_md "$(printf 'shinstack-mode: auto\nfactory-review-rounds: many')"
+  echo "PASS" | fixture gantry-gate-evidence --force-with-lease
+  finish build "$BUILT"
+  act
+  assert_eq failed "$(status_of gate)" "gate"
+  assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" "CLAUDE.md line [factory-review-rounds: many] is not factory-review-rounds: N, with N from 1 to 5"
+}
