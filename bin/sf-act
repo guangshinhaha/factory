@@ -296,7 +296,7 @@ round_of() {
   echo 1
 }
 # review_rounds: (exit 1: a bad line, its reason printed) how many review rounds an issue gets: 2,
-# or the one `factory-review-rounds: <1-5>` line in CLAUDE.md on origin's default branch (#229).
+# or the one `factory-review-rounds: N` (1 to 5) line in CLAUDE.md on origin's default branch (#229).
 # Read from the last fetch (model_for fetches before every worker), once per fire.
 review_rounds() {
   if [ -n "${rr_n:-}" ]; then echo "$rr_n"; return 0; fi
@@ -313,7 +313,7 @@ review_rounds() {
     esac
     case "$rr_v" in
       [1-5]) rr_n=$rr_v ;;
-      *) rr_n=; echo "CLAUDE.md line [$rr_l] is not factory-review-rounds: <1-5>"; return 1 ;;
+      *) rr_n=; echo "CLAUDE.md line [$rr_l] is not factory-review-rounds: N, with N from 1 to 5"; return 1 ;;
     esac
   fi
   echo "$rr_n"
@@ -548,6 +548,8 @@ brief_for() {
       fi
       if [ "$st" = build ] || [ "$st" = review ]; then
         rr=$(review_rounds) || { echo "$rr"; return 1; }
+        # A line lowered mid-run: the round underway still finishes, then act_stop stops it.
+        [ "$rd" -le "$rr" ] || rr=$rd
         set -- "$@" --round "$rd" --rounds "$rr"
       fi
       ;;
@@ -1369,7 +1371,7 @@ act_stop() {
       rd=$(round_of "$title")
       if ! rr=$(review_rounds); then stop_now "$title: $status in round $rd, and $rr" >&2; return; fi
       if [ "$rd" -ge "$rr" ]; then
-        stop_now "$title: $status in round $rd ($(rget "$rj" .comment_url)), the last of $rr. A \`factory-review-rounds: <1-5>\` line in CLAUDE.md sets how many rounds an issue gets." >&2
+        stop_now "$title: $status in round $rd ($(rget "$rj" .comment_url)), the last of $rr. A \`factory-review-rounds\` line in CLAUDE.md, such as \`factory-review-rounds: 3\` (1 to 5), sets how many rounds an issue gets." >&2
         return
       fi
       rework "$run" "$t" "$rj"

@@ -541,7 +541,13 @@ test_an_opt_in_line_inside_an_html_comment_does_not_count() {
 test_every_off_reason_says_what_turns_auto_ready_back_on() {
   world
   open_issues "[$(issue 7),$(issue 4 auto-readied,needs-shin)]"
-  assert_off "auto-readied #4 stopped as needs-shin; it turns back on once #4 has no needs-shin label"
+  assert_off "auto-readied #4 stopped as needs-shin; it turns back on once #4 closes or triage iceboxes it"
+  # The claim holds: re-readied, it is in flight (the cap); iceboxed without needs-shin, auto-ready is on.
+  open_issues "[$(issue 7),$(issue 4 auto-readied,ready)]"
+  assert_off "cap: #4 already auto-readied and in flight"
+  open_issues "[$(issue 7),$(issue 4 auto-readied,icebox)]"
+  autoready check "$REPO"
+  assert_eq ON "$last" "check after triage iceboxed #4"
   open_issues "[$(issue 7),$(issue 3 auto-ready-off OWNER 'stop')]"
   assert_off "removing that label turns it back on"
 }

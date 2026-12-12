@@ -177,7 +177,7 @@ st=$(jq -r --slurpfile c "$tmp/comments.json" "$MARKS"'
 kill='' stuck='' flight=0 flight_list='' day=0
 eval "${st%"$cr"}"
 [ -z "$kill" ] || off "kill switch: $kill is labelled auto-ready-off; removing that label turns it back on"
-[ -z "$stuck" ] || off "auto-readied $stuck stopped as needs-shin; it turns back on once $stuck has no needs-shin label (answer it in triage) or is closed"
+[ -z "$stuck" ] || off "auto-readied $stuck stopped as needs-shin; it turns back on once $stuck closes or triage iceboxes it (re-readying it keeps auto-ready off until it closes, as it is then in flight)"
 [ "$flight" -lt "$FLIGHT_CAP" ] || off "cap: $flight_list already auto-readied and in flight (at most $FLIGHT_CAP); it turns back on once that closes or goes to icebox"
 [ "$day" -lt "$DAY_CAP" ] || off "cap: $day issues auto-readied in the last 24 hours (at most $DAY_CAP); it turns back on as the oldest passes 24 hours"
 
