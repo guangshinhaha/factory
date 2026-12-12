@@ -185,3 +185,13 @@ test_step_7_settles_older_batch_threads_after_a_launch() {
   s=$(cat "$FACTORY_ROOT/skills/foreman/SKILL.md")
   assert_contains "$s" 'Right after a launch, settle the older batches (#170): `t3_thread_organize` with `action` `settle`'
 }
+
+# #170: triage step 5 never iceboxes again an issue whose icebox was removed. Runs the skill's own filter.
+test_triage_auto_apply_filter_finds_a_removed_icebox_and_only_that() {
+  f=$(sed -n "s/.*issues\/<n>\/events --jq '\([^']*\)'.*/\1/p" "$FACTORY_ROOT/skills/triage/SKILL.md")
+  [ -n "$f" ] || fail "triage step 5 events filter not found"
+  undone='[{"event":"labeled","label":{"name":"icebox"},"created_at":"2026-12-01T00:00:00Z"},{"event":"unlabeled","label":{"name":"icebox"},"created_at":"2026-12-02T00:00:00Z"}]'
+  assert_eq "$(printf '%s' "$undone" | jq -r "$f")" "2026-12-02T00:00:00Z"
+  other='[{"event":"unlabeled","label":{"name":"ready"},"created_at":"2026-12-02T00:00:00Z"},{"event":"labeled","label":{"name":"icebox"},"created_at":"2026-12-03T00:00:00Z"},{"event":"closed","created_at":"2026-12-04T00:00:00Z"}]'
+  assert_eq "$(printf '%s' "$other" | jq -r "$f")" ""
+}
