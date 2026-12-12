@@ -746,11 +746,17 @@ needs_refs() {
     }'
 }
 
-# refs_body: a PR body on stdin, with every closing keyword for the issue turned into `Refs`, and the
-# factory's Scope line narrowed to leave out the steps only the owner can take.
+# refs_body: a PR body on stdin, with every closing keyword GitHub honours for the issue turned into
+# `Refs #N` (any case; `#N`, `owner/repo#N` or the issue's URL; a loop, so keywords side by side all
+# go), and the factory's Scope line narrowed to leave out the steps only the owner can take.
 refs_body() {
+  rb_repo=$(printf '%s' "$repo" | sed 's/[.]/[.]/g')
+  rb_kw='[Cc][Ll][Oo][Ss][Ee]([Ss]|[Dd])?|[Ff][Ii][Xx]([Ee][Ss]|[Ee][Dd])?|[Rr][Ee][Ss][Oo][Ll][Vv][Ee]([Ss]|[Dd])?'
+  rb_ref="(#|$rb_repo#|[Hh][Tt][Tt][Pp][Ss]://[Gg][Ii][Tt][Hh][Uu][Bb][.][Cc][Oo][Mm]/$rb_repo/issues/)"
   sed -E \
-    -e "s/(^|[^[:alnum:]_])([Cc]lose[sd]?|[Ff]ix(e[sd])?|[Rr]esolve[sd]?):?[[:space:]]+#$issue([^0-9]|\$)/\1Refs #$issue\4/g" \
+    -e ':a' \
+    -e "s,(^|[^[:alnum:]_])($rb_kw):?[[:space:]]+$rb_ref$issue([^0-9]|\$),\1Refs #$issue\7," \
+    -e 'ta' \
     -e "s/the issue's Done when is the scope\.\$/the issue's Done when is the scope, except the steps only the owner can take (its live check, or what makes it hands-on). The issue stays open for them./"
 }
 
@@ -1348,6 +1354,7 @@ body_fix() {
   bf_st=$(station_of "$(title_of "$2")")
   if [ "$bf_st" = verify ]; then
     bf_d=$(task_dispatch "$2")
+    [ -n "$bf_d" ] || { log "dispatch of task $2 not read; next fire retries the body fix"; return 1; }
     bf_marks=$(markers_since_ready "$repo" "$issue") || { log "timeline of #$issue not read"; return 1; }
     bf_seen=$(printf '%s\n' "$bf_marks" | jq -r --arg t "$2" '[.[] | select(.kind == "body-fix" and .task == $t) | .dispatch] | last // empty')
     bf_seen=${bf_seen%"$cr"}

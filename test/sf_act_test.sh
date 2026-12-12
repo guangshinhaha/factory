@@ -1719,3 +1719,23 @@ test_a_body_fix_that_died_before_verify_went_ready_is_finished_by_the_next_fire(
   assert_eq dispatched "$(status_of verify)" "verify"
   assert_eq 0 "$(count_calls 'sf-stop')" "sf-stop calls"
 }
+
+# refs_body, cut out of bin/sf-act: every closing form GitHub honours for #7 becomes Refs #7, and
+# nothing else changes (review round 1 on #231).
+test_refs_body_turns_every_closing_form_for_the_issue_into_refs_and_leaves_the_rest() {
+  sed -n '/^refs_body() {/,/^}/p' "$FACTORY_ROOT/bin/sf-act" > "$TEST_TMP/rb.sh"
+  # shellcheck disable=SC2034 # read by the sourced refs_body
+  repo=acme/app issue=7
+  . "$TEST_TMP/rb.sh"
+  for f in 'Closes #7' 'CLOSES #7' 'closed #7' 'Fixes: #7' 'fix #7' 'RESOLVED #7' 'Closes acme/app#7' \
+    'Fixes https://github.com/acme/app/issues/7' 'see it. Closes #7.' '(fixes #7)'; do
+    got=$(printf '%s\n' "$f" | refs_body)
+    case "$got" in *'Refs #7'*) ;; *) fail "[$f] became [$got]" ;; esac
+    refuted "$(printf '%s' "$got" | tr '[:upper:]' '[:lower:]')" "es #7"
+  done
+  assert_eq 'Refs #7 Refs #7, Refs #7' "$(printf 'Closes #7 Fixes #7, resolves #7\n' | refs_body)" "keywords side by side"
+  for f in 'Closes #70' 'Closes #17' 'Closes other/app#7' 'Fixes https://github.com/other/app/issues/7' \
+    'Closes acmeXapp#7' 'Refs #7' 'encloses #7' 'prefix #7'; do
+    assert_eq "$f" "$(printf '%s\n' "$f" | refs_body)" "untouched [$f]"
+  done
+}
