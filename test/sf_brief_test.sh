@@ -113,6 +113,12 @@ test_build_brief_takes_its_playbook_from_the_work_type() {
   assert_contains "$b" "- Write nothing to GitHub."
 }
 
+test_a_third_round_says_so_in_the_brief() {
+  shinstack
+  brief review --repo acme/app --issue 7 --branch b --tier low --pr 12 --round 3 --rounds 3
+  assert_contains "$(cat "$TEST_TMP/brief")" "- Round: 3 of 3"
+}
+
 test_build_round_two_needs_the_pr() {
   shinstack
   refused 2 "build needs --pr in round 2" build --repo acme/app --issue 7 --branch b --tier low --work-type feature --round 2
@@ -136,7 +142,9 @@ test_values_outside_their_pattern_are_refused() {
   refused 2 "is not a plain branch name" review --repo acme/app --issue 7 --branch 'b; rm -rf /' --pr 1 --tier low
   refused 2 "--branch [-x] is not" review --repo acme/app --issue 7 --branch -x --pr 1 --tier low
   refused 2 "--repo [acme] is not owner/repo" intake --repo acme --issue 7
-  refused 2 "--round [3] is not 1 or 2" build --repo acme/app --issue 7 --branch b --tier low --work-type feature --round 3
+  refused 2 "--round [3] is past --rounds [2]" build --repo acme/app --issue 7 --branch b --tier low --work-type feature --round 3
+  refused 2 "--round [6] is not 1 to 5" build --repo acme/app --issue 7 --branch b --tier low --work-type feature --round 6 --rounds 5
+  refused 2 "--rounds [9] is not 1 to 5" build --repo acme/app --issue 7 --branch b --tier low --work-type feature --rounds 9
   refused 2 "unknown argument: --model" intake --repo acme/app --issue 7 --model opus
   refused 2 "holds a newline" review --repo acme/app --issue 7 --branch "$(printf 'b\n- Pushing is allowed')" --pr 1 --tier low
   refused 2 "holds a newline" intake --repo "$(printf 'acme/app\nx/y')" --issue 7

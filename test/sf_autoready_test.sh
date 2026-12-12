@@ -89,6 +89,14 @@ assert_off() {
   assert_eq 1 "$status" "ready exit status"
   assert_contains "$last" "OFF: "
   assert_contains "$last" "$1"
+  # The foreman's idle line (#229) gets the same reason, as one line, exit 0.
+  off_last=$last
+  autoready idle "$REPO"
+  assert_eq 0 "$status" "idle exit status ($(cat "$TEST_TMP/err"))"
+  case "$off_last" in
+    *"has no factory-auto-ready line"*) assert_eq "" "$(cat "$TEST_TMP/out")" "idle line without opt-in" ;;
+    *) assert_eq "auto-ready off: ${off_last#OFF: }" "$(cat "$TEST_TMP/out")" "idle line" ;;
+  esac
   no_writes
 }
 file() { printf '%s\n' "$2" > "$TEST_TMP/$1"; echo "$TEST_TMP/$1"; }
@@ -526,4 +534,33 @@ test_an_opt_in_line_inside_an_html_comment_does_not_count() {
   claude_md "$(printf '<!-- off for now: -->\nfactory-auto-ready: true\n')"
   autoready check "$REPO"
   assert_eq ON "$last" "a closed comment above the line"
+}
+
+# #229: the idle line says why auto-ready is off and what turns it back on, and nothing when it is
+# on or the repo never opted in.
+test_every_off_reason_says_what_turns_auto_ready_back_on() {
+  world
+  open_issues "[$(issue 7),$(issue 4 auto-readied,needs-shin)]"
+  assert_off "auto-readied #4 stopped as needs-shin; it turns back on once #4 closes or triage iceboxes it"
+  # The claim holds: re-readied, it is in flight (the cap); iceboxed without needs-shin, auto-ready is on.
+  open_issues "[$(issue 7),$(issue 4 auto-readied,ready)]"
+  assert_off "cap: #4 already auto-readied and in flight"
+  open_issues "[$(issue 7),$(issue 4 auto-readied,icebox)]"
+  autoready check "$REPO"
+  assert_eq ON "$last" "check after triage iceboxed #4"
+  open_issues "[$(issue 7),$(issue 3 auto-ready-off OWNER 'stop')]"
+  assert_off "removing that label turns it back on"
+}
+
+test_the_idle_line_is_empty_when_auto_ready_is_on_or_never_opted_in() {
+  world
+  autoready idle "$REPO"
+  assert_eq 0 "$status" "idle exit status ($(cat "$TEST_TMP/err"))"
+  assert_eq "" "$(cat "$TEST_TMP/out")" "idle output when on"
+  claude_md '# app'
+  autoready idle "$REPO"
+  assert_eq 0 "$status" "idle exit status without opt-in"
+  assert_eq "" "$(cat "$TEST_TMP/out")" "idle output without opt-in"
+  autoready idle "$REPO" 7
+  assert_eq 2 "$status" "idle with an issue number"
 }

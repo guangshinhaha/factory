@@ -1739,3 +1739,82 @@ test_refs_body_turns_every_closing_form_for_the_issue_into_refs_and_leaves_the_r
     assert_eq "$f" "$(printf '%s\n' "$f" | refs_body)" "untouched [$f]"
   done
 }
+
+# #229: a repo can give an issue more review rounds than 2 with one CLAUDE.md line.
+test_a_factory_review_rounds_line_gives_a_third_round_and_the_last_round_stops() {
+  world
+  claude_md "$(printf 'shinstack-mode: auto\nfactory-review-rounds: 3')"
+  to_review
+  echo "PASS" | fixture gantry-gate-evidence --force-with-lease
+  finish review 'factory-result: {"station":"review","status":"findings","head_sha":"abc","comment_url":"u","findings":1}' failed
+  acts
+  assert_contains "$(spec_of 'build r2')" "- Round: 2 of 3"
+  finish 'build r2' "$BUILT"
+  acts
+  finish 'review r2' "$CLEAN"
+  acts
+  finish 'verify r2' 'factory-result: {"station":"verify","status":"FAIL","verdict":"FAIL","head_sha":"abc","comment_url":"https://x/c2"}' failed
+  acts
+  assert_eq 0 "$(count_calls 'sf-stop')" "sf-stop calls after round 2"
+  assert_contains "$(result_of 'verify r2')" '"status":"reworked"'
+  assert_eq dispatched "$(status_of 'build r3')" "build r3"
+  assert_contains "$(spec_of 'build r3')" "- Round: 3 of 3"
+  finish 'build r3' "$BUILT"
+  acts
+  assert_contains "$(spec_of 'review r3')" "- Round: 3 of 3"
+  finish 'review r3' "$CLEAN"
+  acts
+  finish 'verify r3' 'factory-result: {"station":"verify","status":"FAIL","verdict":"FAIL","head_sha":"abc","comment_url":"https://x/c3"}' failed
+  acts
+  assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" "verify r3: FAIL in round 3 (https://x/c3), the last of 3."
+  refuted "$(grep '^sf-stop' "$FAKE_LOG")" "<"
+  assert_eq 0 "$(count_titled 'build r4')" "build r4 tasks"
+}
+
+# Review round 1 on #233: a line lowered mid-run never wedges the round underway; it finishes, then stops.
+test_a_rounds_line_lowered_mid_run_lets_the_round_underway_finish_then_stops() {
+  world
+  claude_md "$(printf 'shinstack-mode: auto\nfactory-review-rounds: 3')"
+  to_review
+  echo "PASS" | fixture gantry-gate-evidence --force-with-lease
+  finish review 'factory-result: {"station":"review","status":"findings","head_sha":"abc","comment_url":"u","findings":1}' failed
+  acts
+  finish 'build r2' "$BUILT"
+  acts
+  finish 'review r2' 'factory-result: {"station":"review","status":"findings","head_sha":"abc","comment_url":"u","findings":1}' failed
+  acts
+  assert_eq dispatched "$(status_of 'build r3')" "build r3"
+  claude_md "$(printf 'shinstack-mode: auto\nfactory-review-rounds: 2')"
+  finish 'build r3' "$BUILT"
+  acts
+  assert_eq dispatched "$(status_of 'review r3')" "review r3"
+  assert_contains "$(spec_of 'review r3')" "- Round: 3 of 3"
+  finish 'review r3' 'factory-result: {"station":"review","status":"findings","head_sha":"abc","comment_url":"https://x/r3","findings":1}' failed
+  acts
+  assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" "review r3: findings in round 3 (https://x/r3), the last of 2."
+}
+
+test_a_malformed_review_rounds_line_stops_instead_of_guessing() {
+  world
+  claude_md "$(printf 'shinstack-mode: auto\nfactory-review-rounds: many')"
+  acts
+  finish intake "$GO"
+  act
+  assert_eq failed "$(status_of route)" "route"
+  assert_eq none "$(status_of build)" "build"
+  assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" "CLAUDE.md line [factory-review-rounds: many] is not factory-review-rounds: N, with N from 1 to 5"
+}
+
+# Review round 2 on #233: a bad line written mid-run stops the issue at the next step that renders a
+# brief, with the line named, instead of failing that step on every fire.
+test_a_bad_rounds_line_written_mid_run_stops_at_the_gate_naming_it() {
+  world
+  claude_md "$(printf 'shinstack-mode: auto\nfactory-review-rounds: 3')"
+  to_build
+  claude_md "$(printf 'shinstack-mode: auto\nfactory-review-rounds: many')"
+  echo "PASS" | fixture gantry-gate-evidence --force-with-lease
+  finish build "$BUILT"
+  act
+  assert_eq failed "$(status_of gate)" "gate"
+  assert_contains "$(grep '^sf-stop' "$FAKE_LOG")" "CLAUDE.md line [factory-review-rounds: many] is not factory-review-rounds: N, with N from 1 to 5"
+}

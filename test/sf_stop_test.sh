@@ -299,6 +299,8 @@ test_a_stop_without_a_cause_says_it_does_not_retry() {
   sf_stop 7 "verdict check failed" > /dev/null
   assert_contains "$(fake_stdin)" "does not retry on its own"
   case "$(fake_stdin)" in *'"cause"'*) fail "a decision's stop names a cause" ;; esac
+  # #229: removing needs-shin alone leaves the issue idle, so the comment names the one command.
+  assert_contains "$(fake_stdin)" "\`gh issue edit 7 -R $REPO --remove-label needs-shin --add-label ready\`"
 }
 
 test_an_unknown_cause_is_a_usage_error() {

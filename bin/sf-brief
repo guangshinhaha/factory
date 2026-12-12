@@ -2,11 +2,12 @@
 # sf-brief: print the brief for one station's T3 child, from skills/brief/template.md, so every
 # worker of a station gets the same brief. Line 1 is `factory-role: <station>`.
 # Usage: sf-brief <station> --repo owner/repo --issue N [--branch B] [--pr N] [--tier T]
-#                 [--work-type W] [--round N]
+#                 [--work-type W] [--round N] [--rounds M]
 #   station    intake | plan | build | review | verify | debrief
 #   --tier     none | low | medium | high (intake's decision)
 #   --work-type feature | bug-fix | refactoring (intake's decision; names the build playbook)
-#   --round    1 or 2: build and review's rework round (default 1)
+#   --round    1 to 5: build and review's rework round (default 1)
+#   --rounds   1 to 5: the rounds the issue gets (default 2; CLAUDE.md's factory-review-rounds, #229)
 # Needs: intake and plan --repo --issue; build also --branch --tier --work-type (and --pr in round 2);
 # review and verify also --branch --pr --tier; debrief also --branch (and --pr when the Run has one).
 #
@@ -30,7 +31,7 @@ case "$station" in
   *) usage_error "station [$station] is not intake, plan, build, review, verify or debrief" ;;
 esac
 
-repo='' issue='' branch='' pr='' tier='' work_type='' round=1
+repo='' issue='' branch='' pr='' tier='' work_type='' round=1 rounds=2
 while [ $# -gt 0 ]; do
   [ $# -ge 2 ] || usage_error "$1 needs a value"
   case "$1" in
@@ -41,6 +42,7 @@ while [ $# -gt 0 ]; do
     --tier) tier=$2 ;;
     --work-type) work_type=$2 ;;
     --round) round=$2 ;;
+    --rounds) rounds=$2 ;;
     *) usage_error "unknown argument: $1" ;;
   esac
   shift 2
@@ -58,7 +60,8 @@ is_number "$issue" || usage_error "--issue [$issue] is not a number"
   || usage_error "--branch [$branch] is not a plain branch name"
 case "$tier" in '' | none | low | medium | high) ;; *) usage_error "--tier [$tier] is not none, low, medium or high" ;; esac
 case "$work_type" in '' | feature | bug-fix | refactoring) ;; *) usage_error "--work-type [$work_type] is not feature, bug-fix or refactoring" ;; esac
-case "$round" in 1 | 2) ;; *) usage_error "--round [$round] is not 1 or 2" ;; esac
+case "$rounds" in [1-5]) ;; *) usage_error "--rounds [$rounds] is not 1 to 5" ;; esac
+case "$round" in [1-5]) [ "$round" -le "$rounds" ] || usage_error "--round [$round] is past --rounds [$rounds]" ;; *) usage_error "--round [$round] is not 1 to 5" ;; esac
 
 # need <flag> <value>: the station needs this flag.
 need() {
@@ -81,7 +84,7 @@ case "$station" in
     ;;
 esac
 # Only build and review have rounds; only build has a work type.
-case "$station" in build | review) ;; *) round='' ;; esac
+case "$station" in build | review) round="$round of $rounds" ;; *) round='' ;; esac
 [ "$station" = build ] || work_type=''
 
 shinstack=${SHINSTACK_ROOT:-}

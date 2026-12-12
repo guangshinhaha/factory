@@ -24,13 +24,14 @@
 # round; a review then carries on, and a verify runs once more at the same head. The gate opens the PR
 # with `Refs #N`, not `Closes`, for an issue only the owner can finish (hands-on, live-check, or a
 # Done when whose last item is a Live check).
-# Round 2 tasks (after review findings or a verify FAIL in round 1) carry the suffix ` r2`.
+# Round k tasks (after review findings or a verify FAIL in round k-1) carry the suffix ` r<k>`. A repo
+# gets 2 rounds, or what one `factory-review-rounds: N` line (1 to 5) in CLAUDE.md on its default branch says (#229).
 # Every inline step creates its children with deps on itself and checks for them first, so a
 # step that dies midway is redone without doubling anything. sf-act binds the Run before each
 # change.
 #
 # A failed task is acted on in the same fire (station result contract, #7): hold with a reset ->
-# sf-hold; findings or FAIL in round 1 -> round 2; anything else -> sf-stop. sf-act marks a task
+# sf-hold; findings or FAIL before the last round -> the next round; anything else -> sf-stop. sf-act marks a task
 # it gives up on `failed` with a `stop` result before calling sf-stop, so a failed sf-stop
 # leaves a dead Run that sf-state turns into the same stop next fire, never a new Run.
 # A build, review, verify or debrief agent that ended with outcome=failure and no report (no
@@ -288,7 +289,35 @@ rget_cached() {
 rget() { if [ "${rg_ok:-0}" = 1 ] && [ "$1" = "${rg_json:-}" ] && rget_cached "$2"; then :; else printf '%s\n' "$1" | jq_lf -r "$2 // empty | tostring"; fi; }
 
 station_of() { printf '%s\n' "${1%% *}"; }
-round_of() { case " $1 " in *" r2 "*) echo 2 ;; *) echo 1 ;; esac; }
+round_of() {
+  for ro_w in $1; do
+    case $ro_w in r[2-9]) echo "${ro_w#r}"; return 0 ;; esac
+  done
+  echo 1
+}
+# review_rounds: (exit 1: a bad line, its reason printed) how many review rounds an issue gets: 2,
+# or the one `factory-review-rounds: N` (1 to 5) line in CLAUDE.md on origin's default branch (#229).
+# Read from the last fetch (model_for fetches before every worker), once per fire.
+review_rounds() {
+  if [ -n "${rr_n:-}" ]; then echo "$rr_n"; return 0; fi
+  rr_def=$(default_ref) || { echo "origin's default branch not known (refs/remotes/origin/HEAD)"; return 1; }
+  git -C "$main" show "$rr_def:CLAUDE.md" 2> /dev/null | LC_ALL=C tr -d '\r' \
+    | LC_ALL=C grep -aEi '^[^a-z]*factory[-_]?review[-_]?rounds' > "$tmp/rounds" || :
+  rr_n=2
+  if [ -s "$tmp/rounds" ]; then
+    rr_l=$(LC_ALL=C sed -n '1{s/^[[:space:]]*//;s/[[:space:]]*$//;p;}' "$tmp/rounds")
+    if [ "$(wc -l < "$tmp/rounds")" -gt 1 ]; then rr_n=; echo "CLAUDE.md repeats factory-review-rounds"; return 1; fi
+    case "$rr_l" in
+      factory-review-rounds:*) rr_v=$(printf '%s' "${rr_l#factory-review-rounds:}" | tr -d ' \t') ;;
+      *) rr_v= ;;
+    esac
+    case "$rr_v" in
+      [1-5]) rr_n=$rr_v ;;
+      *) rr_n=; echo "CLAUDE.md line [$rr_l] is not factory-review-rounds: N, with N from 1 to 5"; return 1 ;;
+    esac
+  fi
+  echo "$rr_n"
+}
 # A worker station's success statuses (contract #7), plus sf-act's own completions.
 ok_status() {
   case "$1:$2" in
@@ -512,12 +541,17 @@ brief_for() {
       rload "$ij"
       set -- "$@" --branch "$(branch)" --tier "$(rget "$ij" .tier)"
       [ "$st" = build ] && set -- "$@" --work-type "$(rget "$ij" .work_type)"
-      if [ "$st" != build ] || [ "$rd" = 2 ]; then
+      if [ "$st" != build ] || [ "$rd" != 1 ]; then
         pr=$(open_pr "$(branch)") || pr=''
     [ -n "$pr" ] || { log "no open PR on $(branch) for the $st brief"; return 1; }
         set -- "$@" --pr "$pr"
       fi
-      case "$st" in build | review) set -- "$@" --round "$rd" ;; esac
+      if [ "$st" = build ] || [ "$st" = review ]; then
+        rr=$(review_rounds) || { echo "$rr"; return 1; }
+        # A line lowered mid-run: the round underway still finishes, then act_stop stops it.
+        [ "$rd" -le "$rr" ] || rr=$rd
+        set -- "$@" --round "$rd" --rounds "$rr"
+      fi
       ;;
   esac
   sf-brief "$@"
@@ -663,7 +697,7 @@ need_result() {
 # appended to a fix build's brief.
 build_tasks() {
   sfx=''
-  [ "${3:-1}" = 2 ] && sfx=' r2'
+  [ "${3:-1}" = 1 ] || sfx=" r$3"
   [ -n "${4:-}" ] && sfx="$sfx fix"
   : > "$tmp/brief"
   if [ -z "$(find_task "build$sfx" "$2")" ]; then
@@ -678,7 +712,7 @@ build_tasks() {
 # review_tasks <run> <parent> <round>: review -> verify -> ship after <parent>.
 review_tasks() {
   sfx=''
-  [ "$3" = 2 ] && sfx=' r2'
+  [ "$3" = 1 ] || sfx=" r$3"
   : > "$tmp/brief"
   if [ -z "$(find_task "review$sfx" "$2")" ]; then brief_for "review$sfx" > "$tmp/brief" || return 1; fi
   rv=$(create "$1" "review$sfx" "[\"$2\"]" "$2" < "$tmp/brief") || return 1
@@ -690,6 +724,7 @@ review_tasks() {
 
 step_route() {
   if ! ij=$(need_result "$(find_task intake)" intake); then give_up "$2" route "$ij"; return 1; fi
+  rounds_ok "$2" route || return 1
   rload "$ij"
   rt_tier=$(rget "$ij" .tier)
   rt_work=$(rget "$ij" .work_type)
@@ -715,7 +750,15 @@ step_route() {
   done_with "$2" "routed"
 }
 
+# rounds_ok <task> <station>: a bad factory-review-rounds line (#229) gives the task up with the line
+# named, before a step renders a build or review brief; a brief can't render without it, so a line
+# broken mid-run would otherwise fail the same step on every fire.
+rounds_ok() {
+  ro_why=$(review_rounds) || { give_up "$1" "$2" "$ro_why"; return 1; }
+}
+
 step_post_plan() {
+  rounds_ok "$2" post-plan || return 1
   p=$(find_task plan)
   if ! pj=$(need_result "$p" plan); then give_up "$2" post-plan "$pj"; return 1; fi
   marks=$(markers_since_ready "$repo" "$issue") || { log "timeline of #$issue not read"; return 1; }
@@ -772,6 +815,7 @@ refs_fix() {
 }
 
 step_gate() {
+  rounds_ok "$2" gate || return 1
   title=$(title_of "$2")
   rd=$(round_of "$title")
   bt=$(jq -r --arg t "$2" '.result.tasks[] | select(.id == $t) | (try (.deps | fromjson) catch []) | .[0] // empty' "$tmp/tasks.json")
@@ -845,8 +889,9 @@ step_ship() {
       ;;
     1) failed_with "$2" "factory-result: {\"station\":\"ship\",\"status\":\"stop\",\"reason\":$(js "${last#STOPPED: }")}" ;;
     3)
-      rd=1
-      [ -n "$(find_task 'review r2')" ] && rd=2
+      rounds_ok "$2" ship || return 1
+      # The round of the verify this ship follows.
+      rd=$(round_of "$(title_of "$(jq -r --arg t "$2" '.result.tasks[] | select(.id == $t) | (try (.deps | fromjson) catch []) | .[0] // empty' "$tmp/tasks.json" | tr -d '\r')")")
       review_tasks "$1" "$2" "$rd" || return 1
       done_with "$2" "$last"
       ;;
@@ -1332,8 +1377,10 @@ act_stop() {
             ;;
         esac
       fi
-      if [ "$(round_of "$title")" = 2 ]; then
-        stop_now "$title: $status in round 2 ($(rget "$rj" .comment_url))" >&2
+      rd=$(round_of "$title")
+      if ! rr=$(review_rounds); then stop_now "$title: $status in round $rd, and $rr" >&2; return; fi
+      if [ "$rd" -ge "$rr" ]; then
+        stop_now "$title: $status in round $rd ($(rget "$rj" .comment_url)), the last of $rr. A \`factory-review-rounds\` line in CLAUDE.md, such as \`factory-review-rounds: 3\` (1 to 5), sets how many rounds an issue gets." >&2
         return
       fi
       rework "$run" "$t" "$rj"
@@ -1388,12 +1435,13 @@ body_fix() {
   act_advance "$1" "$2"
 }
 
-# rework <run> <failed task> <its result>: round 2. New build r2 + gate r2 first (deps on the
-# failed task), then every other pending task is superseded (leaves first, so none turns ready
-# on the way), then the failed task is completed, which releases build r2.
+# rework <run> <failed task> <its result>: the next round. New build r<k> + gate r<k> first (deps on
+# the failed task), then every other pending task is superseded (leaves first, so none turns ready
+# on the way), then the failed task is completed, which releases build r<k>.
 rework() {
   bind "$1" || return 1
-  keep=$(build_tasks "$1" "$2" 2) || return 1
+  rw_next=$(($(round_of "$(title_of "$2")") + 1))
+  keep=$(build_tasks "$1" "$2" "$rw_next") || return 1
   jq -r --arg keep "$keep" '
     def leaves_first: if length == 0 then [] else
       (. as $ts | [$ts[] | select(.id as $i | all($ts[]; (try (.deps | fromjson) catch []) | index($i) | not))][0]) as $leaf
@@ -1402,7 +1450,7 @@ rework() {
     "$tmp/tasks.json" > "$tmp/supersede.raw" || return 1
   tr -d '\r' < "$tmp/supersede.raw" > "$tmp/supersede" || return 1
   while IFS= read -r s; do
-    done_with "$s" "superseded by round 2" || return 1
+    done_with "$s" "superseded by round $rw_next" || return 1
   done < "$tmp/supersede"
   done_with "$2" "factory-result: {\"station\":$(js "$(station_of "$(title_of "$2")")"),\"status\":\"reworked\",\"was\":$3}"
 }

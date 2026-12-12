@@ -8,7 +8,7 @@ You are the factory's {{station}} station for {{repo}}#{{issue}}. Read {{skill}}
 - PR: {{pr_url}}
 - Tier: {{tier}}
 - Work type: {{work_type}}
-- Round: {{round}} of 2
+- Round: {{round}}
 - Playbook: {{playbook}}
 - shinstack: {{shinstack}}
 
